@@ -486,11 +486,12 @@ def add_trade_to_candle(
     level["trades"] += 1
     level["delta"] = level["buy"] - level["sell"]
 
-    # Single-Formula Iceberg Reload Math (Zero Double Counting!)
+    # Strict Institutional Iceberg Reload Math (Filters out normal MM replenishment noise!)
     if candle["timeframe"] == "1m":
         d_raw = dom_raw_telemetry[symbol]
         d_cell = d_raw[price_level]
         d_cell["ts"] = now_ms()
+        ice_min_vol = max(rolling_book_depth_tracker.get(symbol, 1.0) * 2.5, rolling_lot_tracker.get(symbol, 0.04) * 18.0)
         if is_buyer_maker:
             if inst_mode == "DISP_WHALE":
                 d_cell["w_sell"] += quantity
@@ -505,7 +506,7 @@ def add_trade_to_candle(
                 (d_raw.get(round_price_to_step(price_level + k * step, step)) or {}).get("peak_bid", 0.0)
                 for k in (-1, 0, 1)
             )
-            if c_peak_bid > 0 and c_sell_exec > c_peak_bid * 1.15:
+            if c_peak_bid > 0 and c_sell_exec >= ice_min_vol and c_sell_exec > c_peak_bid * 2.40:
                 d_cell["iceberg_bid"] = round(c_sell_exec - c_peak_bid, 4)
         else:
             if inst_mode == "DISP_WHALE":
@@ -521,7 +522,7 @@ def add_trade_to_candle(
                 (d_raw.get(round_price_to_step(price_level + k * step, step)) or {}).get("peak_ask", 0.0)
                 for k in (-1, 0, 1)
             )
-            if c_peak_ask > 0 and c_buy_exec > c_peak_ask * 1.15:
+            if c_peak_ask > 0 and c_buy_exec >= ice_min_vol and c_buy_exec > c_peak_ask * 2.40:
                 d_cell["iceberg_ask"] = round(c_buy_exec - c_peak_ask, 4)
 
 
@@ -1066,14 +1067,7 @@ def apply_orderbook_event(symbol, event):
                         else:
                             d_cell["aged_ask_pull"] = round(d_cell["aged_ask_pull"] + aged_unmatched_qty, 4)
 
-                    stamp_liquidity_event_to_active_candles(
-                        symbol,
-                        price,
-                        side,
-                        aged_unmatched_qty,
-                        max(old_quantity, aged_consumed_qty, aged_unmatched_qty),
-                        "LIQUIDITY_PULLED",
-                    )
+                    
 
                     liquidity_record = {
                         "time": event_time,
@@ -3136,7 +3130,7 @@ async function fetchData(forceNow = false) {
 async function fetchSmtPeer() {
     const peerSym = (symbol === 'BTCUSDT') ? 'ETHUSDT' : 'BTCUSDT';
     try {
-        const res = await fetch(`/api/candles?symbol=${peerSym}&timeframe=${tf}&limit=8`);
+        const res = await fetch(`/api/candles?symbol=${peerSym}&timeframe=${tf}&limit=30`);
         const d = await res.json();
         if (d.status === 'ok' && d.candles) {
             peerCandles = d.candles;
@@ -3148,46 +3142,130 @@ async function fetchSmtPeer() {
 
 function updateSmtRadar(peerSym) {
     const el = document.getElementById('smtRadarBox');
-    if (!candles || candles.length < 5 || !peerCandles || peerCandles.length < 5) return;
+    if (!candles || candles.length < 10 || !peerCandles || peerCandles.length < 10) return;
 
-    const curSet = candles.slice(-6);
-    const peerSet = peerCandles.slice(-6);
-    const cLast = curSet[curSet.length - 1];
-    const pLast = peerSet[peerSet.length - 1];
+    if (smtState.sym !== symbol || smtState.tf !== tf) {
+        smtState = { bias: 0, text: 'SYNCED', sym: symbol, tf: tf, pivotPx: null, peerPivotPx: null, invalidPx: null, targetPx: null, age: 0 };
+    }
 
-    const cPrevLow = Math.min(...curSet.slice(0, -1).map(x => x.low));
-    const cPrevHigh = Math.max(...curSet.slice(0, -1).map(x => x.high));
-    const pPrevLow = Math.min(...peerSet.slice(0, -1).map(x => x.low));
-    const pPrevHigh = Math.max(...peerSet.slice(0, -1).map(x => x.high));
+    const peerMap = new Map();
+    peerCandles.forEach(p => peerMap.set(p.start, p));
+    const aligned = [];
+    candles.slice(-28).forEach(c => {
+        const p = peerMap.get(c.start);
+        if (p) aligned.push({ c, p });
+    });
+    if (aligned.length < 10) return;
 
-    const cSweptLow = cLast.low <= cPrevLow;
-    const pSweptLow = pLast.low <= pPrevLow;
-    const cSweptHigh = cLast.high >= cPrevHigh;
-    const pSweptHigh = pLast.high >= pPrevHigh;
+    const n = aligned.length;
+    const cLast = aligned[n - 1].c;
+    const pLast = aligned[n - 1].p;
+
+    let swingLowIdx = -1, swingHighIdx = -1;
+    for (let i = n - 4; i >= 2; i--) {
+        if (swingLowIdx === -1) {
+            const cLo = aligned[i].c.low, pLo = aligned[i].p.low;
+            const cIsPivotLo = cLo <= aligned[i - 1].c.low && cLo <= aligned[i - 2].c.low && cLo <= aligned[i + 1].c.low && cLo <= aligned[i + 2].c.low;
+            const pIsPivotLo = pLo <= aligned[i - 1].p.low && pLo <= aligned[i - 2].p.low && pLo <= aligned[i + 1].p.low && pLo <= aligned[i + 2].p.low;
+            if (cIsPivotLo || pIsPivotLo) swingLowIdx = i;
+        }
+        if (swingHighIdx === -1) {
+            const cHi = aligned[i].c.high, pHi = aligned[i].p.high;
+            const cIsPivotHi = cHi >= aligned[i - 1].c.high && cHi >= aligned[i - 2].c.high && cHi >= aligned[i + 1].c.high && cHi >= aligned[i + 2].c.high;
+            const pIsPivotHi = pHi >= aligned[i - 1].p.high && pHi >= aligned[i - 2].p.high && pHi >= aligned[i + 1].p.high && pHi >= aligned[i + 2].p.high;
+            if (cIsPivotHi || pIsPivotHi) swingHighIdx = i;
+        }
+        if (swingLowIdx !== -1 && swingHighIdx !== -1) break;
+    }
 
     const shortSym = symbol.replace('USDT', '');
     const shortPeer = peerSym.replace('USDT', '');
+    const dec = rawStep < 0.01 ? 4 : (rawStep < 1 ? 2 : 1);
 
-    if (cSweptLow !== pSweptLow) {
-        const stronger = !cSweptLow ? shortSym : shortPeer;
-        smtState = { bias: 1, text: `Bull SMT (${stronger} Held Low)` };
-        el.style.background = 'rgba(0, 229, 255, 0.20)';
+    // Check Invalidation or Target Completion of Existing Locked Swing SMT
+    if (smtState.bias === 1) {
+        const bothBrokeLow = (cLast.close < smtState.invalidPx) && (smtState.peerPivotPx !== null && pLast.low < smtState.peerPivotPx);
+        const hitOppHigh = smtState.targetPx !== null && cLast.high >= smtState.targetPx;
+        if (bothBrokeLow || hitOppHigh) {
+            smtState = { bias: 0, text: 'SYNCED', sym: symbol, tf: tf, pivotPx: null, peerPivotPx: null, invalidPx: null, targetPx: null, age: 0 };
+        }
+    } else if (smtState.bias === -1) {
+        const bothBrokeHigh = (cLast.close > smtState.invalidPx) && (smtState.peerPivotPx !== null && pLast.high > smtState.peerPivotPx);
+        const hitOppLow = smtState.targetPx !== null && cLast.low <= smtState.targetPx;
+        if (bothBrokeHigh || hitOppLow) {
+            smtState = { bias: 0, text: 'SYNCED', sym: symbol, tf: tf, pivotPx: null, peerPivotPx: null, invalidPx: null, targetPx: null, age: 0 };
+        }
+    }
+
+    // Scan Post-Pivot Window for Fresh Structural Swing SMT (Locks & Persists!)
+    let freshBull = null, freshBear = null;
+    if (swingLowIdx !== -1) {
+        const refCLo = aligned[swingLowIdx].c.low;
+        const refPLo = aligned[swingLowIdx].p.low;
+        let postCLo = Infinity, postPLo = Infinity, sweepAge = 99;
+        for (let j = swingLowIdx + 1; j < n; j++) {
+            if (aligned[j].c.low < postCLo) postCLo = aligned[j].c.low;
+            if (aligned[j].p.low < postPLo) postPLo = aligned[j].p.low;
+            if ((aligned[j].c.low < refCLo) !== (aligned[j].p.low < refPLo)) sweepAge = n - 1 - j;
+        }
+        const cSwept = postCLo < refCLo;
+        const pSwept = postPLo < refPLo;
+        if (cSwept !== pSwept && sweepAge <= 10 && cLast.close >= postCLo) {
+            const stronger = !cSwept ? shortSym : shortPeer;
+            const oppHi = swingHighIdx !== -1 ? aligned[swingHighIdx].c.high : null;
+            freshBull = {
+                bias: 1, sym: symbol, tf: tf,
+                pivotPx: refCLo, peerPivotPx: refPLo,
+                invalidPx: Math.min(refCLo, postCLo), targetPx: oppHi, age: sweepAge,
+                text: `BULL SWING SMT (${stronger} Held ${refCLo.toFixed(dec)} | ${sweepAge}c)`
+            };
+        }
+    }
+
+    if (swingHighIdx !== -1) {
+        const refCHi = aligned[swingHighIdx].c.high;
+        const refPHi = aligned[swingHighIdx].p.high;
+        let postCHi = -Infinity, postPHi = -Infinity, sweepAge = 99;
+        for (let j = swingHighIdx + 1; j < n; j++) {
+            if (aligned[j].c.high > postCHi) postCHi = aligned[j].c.high;
+            if (aligned[j].p.high > postPHi) postPHi = aligned[j].p.high;
+            if ((aligned[j].c.high > refCHi) !== (aligned[j].p.high > refPHi)) sweepAge = n - 1 - j;
+        }
+        const cSwept = postCHi > refCHi;
+        const pSwept = postPHi > refPHi;
+        if (cSwept !== pSwept && sweepAge <= 10 && cLast.close <= postCHi) {
+            const weaker = !cSwept ? shortSym : shortPeer;
+            const oppLo = swingLowIdx !== -1 ? aligned[swingLowIdx].c.low : null;
+            freshBear = {
+                bias: -1, sym: symbol, tf: tf,
+                pivotPx: refCHi, peerPivotPx: refPHi,
+                invalidPx: Math.max(refCHi, postCHi), targetPx: oppLo, age: sweepAge,
+                text: `BEAR SWING SMT (${weaker} Failed ${refCHi.toFixed(dec)} | ${sweepAge}c)`
+            };
+        }
+    }
+
+    if (freshBull && (!freshBear || freshBull.age <= freshBear.age)) {
+        smtState = freshBull;
+    } else if (freshBear) {
+        smtState = freshBear;
+    }
+
+    if (smtState.bias === 1) {
+        el.style.background = 'rgba(0, 229, 255, 0.22)';
         el.style.borderColor = '#00e5ff';
         el.style.color = '#00e5ff';
-        el.innerText = `🚨 BULL SMT: ${stronger} Held Low!`;
-    } else if (cSweptHigh !== pSweptHigh) {
-        const weaker = !cSweptHigh ? shortSym : shortPeer;
-        smtState = { bias: -1, text: `Bear SMT (${weaker} Failed High)` };
+        el.innerText = `🚨 ${smtState.text}`;
+    } else if (smtState.bias === -1) {
         el.style.background = 'rgba(255, 145, 0, 0.22)';
         el.style.borderColor = '#ff9100';
         el.style.color = '#ffab00';
-        el.innerText = `🚨 BEAR SMT: ${weaker} Failed High!`;
+        el.innerText = `🚨 ${smtState.text}`;
     } else {
-        smtState = { bias: 0, text: 'SYNCED' };
         el.style.background = '#181d2c';
         el.style.borderColor = '#37474f';
         el.style.color = '#90a4ae';
-        el.innerText = `🔗 SMT: ${shortSym}/${shortPeer} SYNCED`;
+        el.innerText = `🔗 SWING SMT: ${shortSym}/${shortPeer} SYNCED`;
     }
 }
 
@@ -3812,20 +3890,24 @@ function drawAll() {
             const bAbsPct = totV > 0 ? Math.round((sellV / totV) * 100) : 0;
             const aAbsPct = totV > 0 ? Math.round((buyV / totV) * 100) : 0;
 
-            // 1. PASSIVE ICEBERG ABSORPTION (Price fails to break through despite heavy Taker volume)
-            const isStealthChurnLvl = clusTot >= Math.max(avgV * 2.4, heavyLvlBenchmark * 1.25) && clusBPct >= 42 && clusAPct >= 42;
-            const inBidCluster = l.price <= lowerClusterTop;
-            const bidClusterHeld = c.close > l.price + effStep * 0.4 && (c.close >= c.open || closePos >= 0.45);
+            // 1. STRICT SNIPER PASSIVE ABSORPTION (Bottom/Top 32% Extreme + >=65% Dominance + Real Shift Away!)
+            const strictAbsCut = Math.max(effectiveHeavyAbsCut * 1.25, heavyLvlBenchmark * 1.40);
+            const isStealthChurnLvl = clusTot >= Math.max(avgV * 3.4, heavyLvlBenchmark * 1.85) && clusBPct >= 43 && clusAPct >= 43;
+            const strictBidZone = c.low + cRange * 0.32;
+            const strictAskZone = c.high - cRange * 0.32;
+
+            const inBidCluster = l.price <= strictBidZone;
+            const bidClusterShifted = c.close > l.price + effStep * 1.0 && (c.close >= c.open || closePos >= 0.55);
             let bidAbsType = null;
-            if (inBidCluster && bidClusterHeld && ((sellV >= effectiveHeavyAbsCut && bAbsPct >= 60) || (clusSell >= effectiveHeavyAbsCut * 1.65 && clusBPct >= 58 && sellV >= heavyLvlBenchmark * 0.85) || isStealthChurnLvl)) {
+            if (inBidCluster && bidClusterShifted && ((sellV >= strictAbsCut && bAbsPct >= 66) || (clusSell >= strictAbsCut * 1.75 && clusBPct >= 65 && sellV >= heavyLvlBenchmark) || isStealthChurnLvl)) {
                 bidAbsType = 'heavy';
                 if (!botSummary || sellV > botSummary.val) botSummary = { type: 'ABS', val: sellV, pct: Math.max(bAbsPct, clusBPct) };
             }
 
-            const inAskCluster = l.price >= upperClusterBot;
-            const askClusterHeld = c.close < l.price - effStep * 0.4 && (c.close <= c.open || closePos <= 0.55);
+            const inAskCluster = l.price >= strictAskZone;
+            const askClusterShifted = c.close < l.price - effStep * 1.0 && (c.close <= c.open || closePos <= 0.45);
             let askAbsType = null;
-            if (inAskCluster && askClusterHeld && ((buyV >= effectiveHeavyAbsCut && aAbsPct >= 60) || (clusBuy >= effectiveHeavyAbsCut * 1.65 && clusAPct >= 58 && buyV >= heavyLvlBenchmark * 0.85) || isStealthChurnLvl)) {
+            if (inAskCluster && askClusterShifted && ((buyV >= strictAbsCut && aAbsPct >= 66) || (clusBuy >= strictAbsCut * 1.75 && clusAPct >= 65 && buyV >= heavyLvlBenchmark) || isStealthChurnLvl)) {
                 askAbsType = 'heavy';
                 if (!topSummary || buyV > topSummary.val) topSummary = { type: 'ABS', val: buyV, pct: Math.max(aAbsPct, clusAPct) };
             }
@@ -3980,8 +4062,8 @@ function drawAll() {
         } else {
             let cBull = 0, cBear = 0;
             // Effort vs Result Scoring
-            if (mktSellPct >= 56 && (c.close >= c.open || lowerWick > bodySize * 0.75)) cBull += 34; // Sellers absorbed!
-            if (mktBuyPct >= 56 && (c.close <= c.open || upperWick > bodySize * 0.75)) cBear += 34;  // Buyers capped!
+            if (mktSellPct >= 56 && ((c.close >= c.open && closePos >= 0.55) || (lowerWick > bodySize * 0.90 && closePos >= 0.55))) cBull += 34; // Sellers absorbed!
+            if (mktBuyPct >= 56 && ((c.close <= c.open && closePos <= 0.45) || (upperWick > bodySize * 0.90 && closePos <= 0.45))) cBear += 34;  // Buyers capped!
             if (mktBuyPct >= 58 && c.close > c.open && closePos >= 0.62 && dispBuyCount > 0) cBull += 30; // True Buy Displacement
             if (mktSellPct >= 58 && c.close < c.open && closePos <= 0.38 && dispSellCount > 0) cBear += 30; // True Sell Displacement
             if (botSummary && closePos >= 0.45) cBull += 28;
@@ -4208,49 +4290,63 @@ function drawAll() {
         // UPGRADED WALL VALIDITY & BROKEN/RECLAIMED INSTITUTIONAL WALL TRACKER
         // (Anchored to Level Price — NEVER flips on 1-second green/red candle color!)
         // =========================================================================
-        const isBidWallValidOnTf = (wallPx, formedIdx) => {
+        // =========================================================================
+        // 3-BEAT ZERO-LAG TREND IGNITION & LOCK + STRICT 2-STAGE ABSORPTION ENGINE
+        // Beat 1: Origin Trap (Swing SMT / Confirmed Absorption / Reclaim / Broken Wall)
+        // Beat 2: Momentum Ignition & Fake Move Filter (Disp + 10s Pull + OIΔ Fuel)
+        // Beat 3: Persistent Trend Lock (Holds full trend until Origin Invalidated!)
+        // =========================================================================
+        if (window._smtSyncVer !== dataVersion && peerCandles.length >= 10) {
+            window._smtSyncVer = dataVersion;
+            updateSmtRadar((symbol === 'BTCUSDT') ? 'ETHUSDT' : 'BTCUSDT');
+        }
+
+        const evalWallFate = (wallPx, side, formedIdx, rcRange) => {
+            let brokenByClosed = false;
             for (let m = formedIdx + 1; m < candles.length - 1; m++) {
-                if (candles[m].close < wallPx - domStep * 0.25) return false;
+                if (side === 'bid' && candles[m].close < wallPx - domStep * 0.25) brokenByClosed = true;
+                if (side === 'ask' && candles[m].close > wallPx + domStep * 0.25) brokenByClosed = true;
             }
-            if (lastC.close < wallPx - domStep * 0.40) return false;
-            return true;
-        };
-        const isAskWallValidOnTf = (wallPx, formedIdx) => {
-            for (let m = formedIdx + 1; m < candles.length - 1; m++) {
-                if (candles[m].close > wallPx + domStep * 0.25) return false;
+            const shiftDist = Math.max(domStep * 1.10, (rcRange || domStep) * 0.22);
+            if (side === 'bid') {
+                if (lastC.close < wallPx - domStep * 0.45) return 'BROKEN';
+                if (brokenByClosed) {
+                    return (prevClosedC.close > wallPx + domStep * 0.30 && lastC.close > wallPx + domStep * 0.30) ? 'RECLAIMED' : 'BROKEN';
+                }
+                return (lastC.close > wallPx + shiftDist) ? 'CONFIRMED' : 'ABSORBING';
+            } else {
+                if (lastC.close > wallPx + domStep * 0.45) return 'BROKEN';
+                if (brokenByClosed) {
+                    return (prevClosedC.close < wallPx - domStep * 0.30 && lastC.close < wallPx - domStep * 0.30) ? 'RECLAIMED' : 'BROKEN';
+                }
+                return (lastC.close < wallPx - shiftDist) ? 'CONFIRMED' : 'ABSORBING';
             }
-            if (lastC.close > wallPx + domStep * 0.40) return false;
-            return true;
         };
 
-        let intactBidAbsWeight = 0, intactAskAbsWeight = 0;
-        let brokenBidLiqWeight = 0, brokenAskLiqWeight = 0;
-        let reclaimedBidWeight = 0, reclaimedAskWeight = 0;
-        let brkBidCnt = 0, brkAskCnt = 0;
-        let reclaimBidCnt = 0, reclaimAskCnt = 0;
-        let recentBidAbsIdx = -1, recentAskAbsIdx = -1;
-        let highestValidAskCap = null, lowestValidBidHold = null;
-        let lastBrokenBidPx = null, lastBrokenAskPx = null;
+        const confirmedBidWalls = [], absorbingBidWalls = [], brokenBidWalls = [], reclaimedBidWalls = [];
+        const confirmedAskWalls = [], absorbingAskWalls = [], brokenAskWalls = [], reclaimedAskWalls = [];
         const domWallStatusMap = new Map();
+        const scanSet = candles.slice(-8);
+        const strictWallBench = Math.max(effCellBench * 2.10, heavyLvlBenchmark * 1.30);
 
-        structSet.forEach((rc, sIdx) => {
-            const globalCandleIdx = candles.length - structSet.length + sIdx;
-            const isRecent3 = sIdx >= Math.max(0, structSet.length - 3);
+        scanSet.forEach((rc, sIdx) => {
+            const globalCandleIdx = candles.length - scanSet.length + sIdx;
+            const isRecent3 = sIdx >= Math.max(0, scanSet.length - 3);
             if (isRecent3) {
                 if (rc.low < minActivePrice) minActivePrice = rc.low;
                 if (rc.high > maxActivePrice) maxActivePrice = rc.high;
             }
             const rcRange = Math.max(rc.high - rc.low, rawStep * 0.5);
             const rcClosePos = (rc.close - rc.low) / rcRange;
-            const lowerSwingZone = rc.low + rcRange * 0.45;
-            const upperSwingZone = rc.high - rcRange * 0.45;
+            const strictBidZone = rc.low + rcRange * 0.32;
+            const strictAskZone = rc.high - rcRange * 0.32;
             const gList = groupFootprint(rc.footprint, rc.low, rc.high, domStep, rc.close, liveRestBench);
 
             for (let i = 0; i < gList.length; i++) {
                 const gl = gList[i];
                 const k = gl.price.toFixed(6);
                 if (isRecent3) {
-                    const recDomWt = (sIdx === structSet.length - 1) ? 1.0 : ((sIdx === structSet.length - 2) ? 0.45 : 0.15);
+                    const recDomWt = (sIdx === scanSet.length - 1) ? 1.0 : ((sIdx === scanSet.length - 2) ? 0.50 : 0.20);
                     let cur = stickyMap.get(k) || { buy: 0, sell: 0, bp: 0, ap: 0, lastFormedIdx: globalCandleIdx };
                     cur.buy += gl.buy * recDomWt;
                     cur.sell += gl.sell * recDomWt;
@@ -4272,98 +4368,76 @@ function drawAll() {
                 const clusTot = clusSell + clusBuy;
                 const clusBPct = clusTot > 0 ? (clusSell / clusTot) * 100 : 0;
                 const clusAPct = clusTot > 0 ? (clusBuy / clusTot) * 100 : 0;
-                const isChurn = clusTot >= effCellBench * 2.3 && clusBPct >= 42 && clusAPct >= 42;
+                const isHeavyChurn = clusTot >= strictWallBench * 1.75 && clusBPct >= 43 && clusAPct >= 43;
                 const bRestHere = bidMap.get(k) || 0;
                 const aRestHere = askMap.get(k) || 0;
                 const rawD = rawDomCluster.get(k);
 
-                const bidRotatedUp = (rc.close >= rc.open || rcClosePos >= 0.45) && (rc.close > gl.price + domStep * 0.4);
-                const askRotatedDn = (rc.close <= rc.open || rcClosePos <= 0.55) && (rc.close < gl.price - domStep * 0.4);
+                const bidHeldCandle = rc.close >= gl.price + domStep * 0.25 && (rc.close >= rc.open || rcClosePos >= 0.48);
+                const askHeldCandle = rc.close <= gl.price - domStep * 0.25 && (rc.close <= rc.open || rcClosePos <= 0.52);
 
-                const wasBidWallFormed = gl.price <= lowerSwingZone && bidRotatedUp && (
-                    (clusSell >= effCellBench * 1.75 && clusBPct >= 58 && gl.sell >= effCellBench * 0.85)
-                    || isChurn
-                    || (gl.sell >= effCellBench * 1.15 && bRestHere >= Math.max(liveRestBench * 1.35, effCellBench))
-                    || (rawD && rawD.iceBid >= effCellBench * 0.65)
+                const hitBidWall = gl.price <= strictBidZone && bidHeldCandle && (
+                    (clusSell >= strictWallBench && clusBPct >= 65 && gl.sell >= effCellBench * 1.15)
+                    || isHeavyChurn
+                    || (gl.sell >= effCellBench * 1.50 && bRestHere >= Math.max(liveRestBench * 1.80, effCellBench * 1.40))
+                    || (rawD && rawD.iceBid >= effCellBench * 1.25)
                 );
 
-                const wasAskWallFormed = gl.price >= upperSwingZone && askRotatedDn && (
-                    (clusBuy >= effCellBench * 1.75 && clusAPct >= 58 && gl.buy >= effCellBench * 0.85)
-                    || isChurn
-                    || (gl.buy >= effCellBench * 1.15 && aRestHere >= Math.max(liveRestBench * 1.35, effCellBench))
-                    || (rawD && rawD.iceAsk >= effCellBench * 0.65)
+                const hitAskWall = gl.price >= strictAskZone && askHeldCandle && (
+                    (clusBuy >= strictWallBench && clusAPct >= 65 && gl.buy >= effCellBench * 1.15)
+                    || isHeavyChurn
+                    || (gl.buy >= effCellBench * 1.50 && aRestHere >= Math.max(liveRestBench * 1.80, effCellBench * 1.40))
+                    || (rawD && rawD.iceAsk >= effCellBench * 1.25)
                 );
 
-                const bidValid = isBidWallValidOnTf(gl.price, globalCandleIdx);
-                const askValid = isAskWallValidOnTf(gl.price, globalCandleIdx);
+                if (hitBidWall) {
+                    const strengthX = Number((clusSell / Math.max(effCellBench, 0.001)).toFixed(1));
+                    const fate = evalWallFate(gl.price, 'bid', globalCandleIdx, rcRange);
+                    const wObj = { price: gl.price, vol: Math.round(clusSell), pct: Math.round(clusBPct), x: strengthX, fate, age: scanSet.length - 1 - sIdx };
 
-                if (wasBidWallFormed) {
-                    const volRatio = clusSell / Math.max(effCellBench, 0.001);
-                    const wMult = Math.min(3.2, Math.max(1.0, volRatio / 1.55));
-                    let hadDeeperBreak = false;
-                    for (let m = globalCandleIdx + 1; m < candles.length - 1; m++) {
-                        if (candles[m].close < gl.price - domStep * 0.30) hadDeeperBreak = true;
-                    }
-
-                    if (bidValid && !hadDeeperBreak) {
+                    if (fate === 'CONFIRMED') {
                         rBidAbs++;
-                        intactBidAbsWeight += wMult;
-                        recentBidAbsIdx = Math.max(recentBidAbsIdx, sIdx);
-                        if (lowestValidBidHold === null || gl.price < lowestValidBidHold) lowestValidBidHold = gl.price;
-                        domWallStatusMap.set(k, { state: 'BID_INTACT', wt: wMult, vol: clusSell, sIdx });
-                    } else if (hadDeeperBreak && prevClosedC.close > gl.price + domStep * 0.20 && lastC.close > gl.price + domStep * 0.20) {
+                        confirmedBidWalls.push(wObj);
+                        domWallStatusMap.set(k, { state: 'BID_INTACT', ...wObj });
+                    } else if (fate === 'RECLAIMED') {
                         rBidAbs++;
-                        reclaimBidCnt++;
-                        reclaimedBidWeight += wMult * 1.25;
-                        intactBidAbsWeight += wMult;
-                        recentBidAbsIdx = Math.max(recentBidAbsIdx, sIdx);
-                        domWallStatusMap.set(k, { state: 'BID_RECLAIMED', wt: wMult, vol: clusSell, sIdx });
+                        reclaimedBidWalls.push(wObj);
+                        domWallStatusMap.set(k, { state: 'BID_RECLAIMED', ...wObj });
+                    } else if (fate === 'ABSORBING') {
+                        absorbingBidWalls.push(wObj);
+                        if (!domWallStatusMap.has(k)) domWallStatusMap.set(k, { state: 'BID_ABSORBING', ...wObj });
                     } else {
-                        brkBidCnt++;
-                        brokenBidLiqWeight += wMult;
-                        lastBrokenBidPx = gl.price;
-                        if (!domWallStatusMap.has(k)) {
-                            domWallStatusMap.set(k, { state: 'BID_BROKEN', wt: wMult, vol: clusSell, sIdx });
-                        }
+                        brokenBidWalls.push(wObj);
+                        if (!domWallStatusMap.has(k)) domWallStatusMap.set(k, { state: 'BID_BROKEN', ...wObj });
                     }
                 }
 
-                if (wasAskWallFormed) {
-                    const volRatio = clusBuy / Math.max(effCellBench, 0.001);
-                    const wMult = Math.min(3.2, Math.max(1.0, volRatio / 1.55));
-                    let hadHigherBreak = false;
-                    for (let m = globalCandleIdx + 1; m < candles.length - 1; m++) {
-                        if (candles[m].close > gl.price + domStep * 0.30) hadHigherBreak = true;
-                    }
+                if (hitAskWall) {
+                    const strengthX = Number((clusBuy / Math.max(effCellBench, 0.001)).toFixed(1));
+                    const fate = evalWallFate(gl.price, 'ask', globalCandleIdx, rcRange);
+                    const wObj = { price: gl.price, vol: Math.round(clusBuy), pct: Math.round(clusAPct), x: strengthX, fate, age: scanSet.length - 1 - sIdx };
 
-                    if (askValid && !hadHigherBreak) {
+                    if (fate === 'CONFIRMED') {
                         rAskAbs++;
-                        intactAskAbsWeight += wMult;
-                        recentAskAbsIdx = Math.max(recentAskAbsIdx, sIdx);
-                        if (highestValidAskCap === null || gl.price > highestValidAskCap) highestValidAskCap = gl.price;
-                        domWallStatusMap.set(k, { state: 'ASK_INTACT', wt: wMult, vol: clusBuy, sIdx });
-                    } else if (hadHigherBreak && prevClosedC.close < gl.price - domStep * 0.20 && lastC.close < gl.price - domStep * 0.20) {
+                        confirmedAskWalls.push(wObj);
+                        domWallStatusMap.set(k, { state: 'ASK_INTACT', ...wObj });
+                    } else if (fate === 'RECLAIMED') {
                         rAskAbs++;
-                        reclaimAskCnt++;
-                        reclaimedAskWeight += wMult * 1.25;
-                        intactAskAbsWeight += wMult;
-                        recentAskAbsIdx = Math.max(recentAskAbsIdx, sIdx);
-                        domWallStatusMap.set(k, { state: 'ASK_RECLAIMED', wt: wMult, vol: clusBuy, sIdx });
+                        reclaimedAskWalls.push(wObj);
+                        domWallStatusMap.set(k, { state: 'ASK_RECLAIMED', ...wObj });
+                    } else if (fate === 'ABSORBING') {
+                        absorbingAskWalls.push(wObj);
+                        if (!domWallStatusMap.has(k)) domWallStatusMap.set(k, { state: 'ASK_ABSORBING', ...wObj });
                     } else {
-                        brkAskCnt++;
-                        brokenAskLiqWeight += wMult;
-                        lastBrokenAskPx = gl.price;
-                        if (!domWallStatusMap.has(k)) {
-                            domWallStatusMap.set(k, { state: 'ASK_BROKEN', wt: wMult, vol: clusBuy, sIdx });
-                        }
+                        brokenAskWalls.push(wObj);
+                        if (!domWallStatusMap.has(k)) domWallStatusMap.set(k, { state: 'ASK_BROKEN', ...wObj });
                     }
                 }
 
-                if (isRecent3) {
-                    const isAskIntactHere = wasAskWallFormed && askValid;
-                    const isBidIntactHere = wasBidWallFormed && bidValid;
-                    if (!isAskIntactHere && gl.buy > gl.sell * 2.5 && gl.buy >= effCellBench * 1.4 && rc.close > gl.price + domStep * 0.3 && lastC.close >= gl.price) dispBullLevels++;
-                    if (!isBidIntactHere && gl.sell > gl.buy * 2.5 && gl.sell >= effCellBench * 1.4 && rc.close < gl.price - domStep * 0.3 && lastC.close <= gl.price) dispBearLevels++;
+                if (sIdx >= Math.max(0, scanSet.length - 2)) {
+                    const stHere = domWallStatusMap.get(k)?.state || '';
+                    if (stHere !== 'ASK_INTACT' && gl.buy > gl.sell * 2.6 && gl.buy >= effCellBench * 1.6 && rc.close > gl.price + domStep * 0.4 && lastC.close >= gl.price) dispBullLevels++;
+                    if (stHere !== 'BID_INTACT' && gl.sell > gl.buy * 2.6 && gl.sell >= effCellBench * 1.6 && rc.close < gl.price - domStep * 0.4 && lastC.close <= gl.price) dispBearLevels++;
                 }
             }
         });
@@ -4373,9 +4447,6 @@ function drawAll() {
         const maxSpanSteps = domStep * 80;
         const minVisibleBucket = Math.max(rawMinB, liveCenterP - maxSpanSteps);
         const maxVisibleBucket = Math.min(rawMaxB, liveCenterP + maxSpanSteps);
-
-        const cRange = Math.max(lastC.high - lastC.low, rawStep * 0.5);
-        const closePos = (lastC.close - lastC.low) / cRange;
 
         const activeDomRows = [];
         for (let p = maxVisibleBucket; p >= minVisibleBucket; p -= domStep) {
@@ -4398,48 +4469,23 @@ function drawAll() {
             const aged10sAp = Math.max(st.ap || 0, rawD.agedAp || 0);
             const aged10sBidAbs = rawD.agedBidExec || 0;
             const aged10sAskAbs = rawD.agedAskExec || 0;
-
             const msFlashBp = rawD.flashBp || 0;
             const msFlashAp = rawD.flashAp || 0;
-
             const totRawBp = aged10sBp + msFlashBp;
             const totRawAp = aged10sAp + msFlashAp;
 
-            // ANTI-PENDULUM FIX: Wall survival depends ONLY on whether price stays above/below the wall level,
-            // NEVER on whether the current live candle is temporarily green or red!
-            const closedCandleKeptBid = (st.lastFormedIdx === candles.length - 1) || (prevClosedC.close >= p - domStep * 0.25);
-            const closedCandleKeptAsk = (st.lastFormedIdx === candles.length - 1) || (prevClosedC.close <= p + domStep * 0.25);
-            const priceHoldingAboveBid = lastC.close >= p - domStep * 0.30;
-            const priceCappedBelowAsk = lastC.close <= p + domStep * 0.30;
-
             const bidHeldAlive = (wStat && wStat.state === 'BID_INTACT') || (
-                closedCandleKeptBid && priceHoldingAboveBid
-                && (st.sell > st.buy * 1.35 || rawD.iceBid > rawD.iceAsk * 1.3 || aged10sBidAbs > aged10sBp)
-                && (rawD.iceBid > effCellBench * 0.30 || st.sell >= effCellBench * 0.85 || aged10sBidAbs >= effCellBench * 0.50)
+                lastC.close > p + domStep * 0.80 && prevClosedC.close >= p - domStep * 0.25
+                && rawD.iceBid >= effCellBench * 1.20 && st.sell > st.buy * 1.80
             );
-
             const askCapAlive = !bidHeldAlive && ((wStat && wStat.state === 'ASK_INTACT') || (
-                closedCandleKeptAsk && priceCappedBelowAsk
-                && (st.buy > st.sell * 1.35 || rawD.iceAsk > rawD.iceBid * 1.3 || aged10sAskAbs > aged10sAp)
-                && (rawD.iceAsk > effCellBench * 0.30 || st.buy >= effCellBench * 0.85 || aged10sAskAbs >= effCellBench * 0.50)
+                lastC.close < p - domStep * 0.80 && prevClosedC.close <= p + domStep * 0.25
+                && rawD.iceAsk >= effCellBench * 1.20 && st.buy > st.sell * 1.80
             ));
-
-            const brkBidAlive = !bidHeldAlive && (
-                (wStat && wStat.state === 'BID_BROKEN') || (
-                    lastC.close < p - domStep * 0.35
-                    && (st.sell >= effCellBench * 1.25 || rawD.iceBid >= effCellBench * 0.50 || aged10sBidAbs >= effCellBench * 0.60)
-                    && st.sell > st.buy * 1.25
-                )
-            );
-
-            const brkAskAlive = !askCapAlive && (
-                (wStat && wStat.state === 'ASK_BROKEN') || (
-                    lastC.close > p + domStep * 0.35
-                    && (st.buy >= effCellBench * 1.25 || rawD.iceAsk >= effCellBench * 0.50 || aged10sAskAbs >= effCellBench * 0.60)
-                    && st.buy > st.sell * 1.25
-                )
-            );
-
+            const absBidAlive = !bidHeldAlive && (wStat && wStat.state === 'BID_ABSORBING');
+            const absAskAlive = !askCapAlive && (wStat && wStat.state === 'ASK_ABSORBING');
+            const brkBidAlive = !bidHeldAlive && (wStat && wStat.state === 'BID_BROKEN');
+            const brkAskAlive = !askCapAlive && (wStat && wStat.state === 'ASK_BROKEN');
             const reclaimBidAlive = (wStat && wStat.state === 'BID_RECLAIMED');
             const reclaimAskAlive = (wStat && wStat.state === 'ASK_RECLAIMED');
 
@@ -4448,7 +4494,7 @@ function drawAll() {
                     p, k, bRest, aRest, st, rawD,
                     aged10sBp, aged10sAp, aged10sBidAbs, aged10sAskAbs,
                     msFlashBp, msFlashAp, totRawBp, totRawAp,
-                    mag, bidHeldAlive, askCapAlive, brkBidAlive, brkAskAlive, reclaimBidAlive, reclaimAskAlive
+                    mag, bidHeldAlive, askCapAlive, absBidAlive, absAskAlive, brkBidAlive, brkAskAlive, reclaimBidAlive, reclaimAskAlive
                 });
             }
         }
@@ -4459,10 +4505,7 @@ function drawAll() {
         let totAged10sBidAbs = 0, totAged10sAskAbs = 0;
         let totFlashBp = 0, totFlashAp = 0;
         let totMsBidAdd = 0, totMsAskAdd = 0;
-        let totIceBid = 0, totIceAsk = 0;
         let nearBidRest = 0, nearAskRest = 0;
-        let maxBidWallPx = null, maxBidWallQty = 0;
-        let maxAskWallPx = null, maxAskWallQty = 0;
 
         activeDomRows.forEach(r => {
             totExecBuy += r.st.buy;
@@ -4473,45 +4516,24 @@ function drawAll() {
             totFlashAp += r.msFlashAp;
             totMsBidAdd += r.rawD.msBidAdd;
             totMsAskAdd += r.rawD.msAskAdd;
-
-            if ((r.bidHeldAlive || r.reclaimBidAlive) && r.p <= lastC.close + domStep * 0.35) {
-                totIceBid += r.rawD.iceBid;
-                totAged10sBidAbs += r.aged10sBidAbs;
-            } else if (r.brkBidAlive && r.p > lastC.close) {
-                brokenBidLiqWeight += Math.min(1.5, (r.rawD.iceBid + r.aged10sBidAbs) / Math.max(effCellBench * 1.5, 1));
-            }
-
-            if ((r.askCapAlive || r.reclaimAskAlive) && r.p >= lastC.close - domStep * 0.35) {
-                totIceAsk += r.rawD.iceAsk;
-                totAged10sAskAbs += r.aged10sAskAbs;
-            } else if (r.brkAskAlive && r.p < lastC.close) {
-                brokenAskLiqWeight += Math.min(1.5, (r.rawD.iceAsk + r.aged10sAskAbs) / Math.max(effCellBench * 1.5, 1));
-            }
-
-            if (r.p <= liveCenterP && r.p >= liveCenterP - domStep * 8) {
-                nearBidRest += r.bRest;
-                if (r.bRest > maxBidWallQty) { maxBidWallQty = r.bRest; maxBidWallPx = r.p; }
-            }
-            if (r.p >= liveCenterP && r.p <= liveCenterP + domStep * 8) {
-                nearAskRest += r.aRest;
-                if (r.aRest > maxAskWallQty) { maxAskWallQty = r.aRest; maxAskWallPx = r.p; }
-            }
+            if (r.bidHeldAlive || r.reclaimBidAlive) totAged10sBidAbs += r.aged10sBidAbs;
+            if (r.askCapAlive || r.reclaimAskAlive) totAged10sAskAbs += r.aged10sAskAbs;
+            if (r.p <= liveCenterP && r.p >= liveCenterP - domStep * 8) nearBidRest += r.bRest;
+            if (r.p >= liveCenterP && r.p <= liveCenterP + domStep * 8) nearAskRest += r.aRest;
             maxRowVal = Math.max(maxRowVal, r.st.buy, r.st.sell, r.totRawBp, r.totRawAp, r.bRest, r.aRest);
         });
 
         const aged10sPullDelta = totAged10sBp - totAged10sAp;
-        const aged10sAbsDelta = totAged10sBidAbs - totAged10sAskAbs;
-
         const srvMs = obData.ms_telemetry || {};
         const msLiveDomDelta = (srvMs.ms_delta !== undefined)
             ? Number(srvMs.ms_delta)
             : ((totMsBidAdd - totFlashBp) - (totMsAskAdd - totFlashAp));
-        const msSrvState = srvMs.state || 'NEU';
         const msSrvLabel = srvMs.dir_label || '⚪MS:NEU';
 
         const curRvol = (lastC.volume || 0) / avgFlowVol;
-        const prevPoc = prevClosedC.poc != null ? prevClosedC.poc : (prevClosedC.high + prevClosedC.low) * 0.5;
         const curPoc = lastC.poc != null ? lastC.poc : (lastC.high + lastC.low) * 0.5;
+        const cRange = Math.max(lastC.high - lastC.low, rawStep * 0.5);
+        const closePos = (lastC.close - lastC.low) / cRange;
 
         let sPocUp = 0, sPocDn = 0;
         const last4 = candles.slice(-4);
@@ -4522,797 +4544,192 @@ function drawAll() {
             }
         }
 
-        let prevSwingHigh = -Infinity, prevSwingLow = Infinity;
-        for (let k = Math.max(0, candles.length - 7); k < candles.length - 1; k++) {
-            if (candles[k].high > prevSwingHigh) prevSwingHigh = candles[k].high;
-            if (candles[k].low < prevSwingLow) prevSwingLow = candles[k].low;
-        }
-
-        const closedCandles = candles.length > 2 ? candles.slice(0, -1) : candles;
-        const closed6 = closedCandles.slice(-6);
-        const avgCandleRange = closed6.reduce((s, x) => s + Math.max(x.high - x.low, rawStep), 0) / Math.max(1, closed6.length);
-
-        // =========================================================================
-        // SIDEWAYS / TWO-WAY EQUAL PRESSURE & OVERLAPPING CHOP DETECTOR
-        // =========================================================================
-        // 1. Check 6-Candle Rotational Efficiency & Color Alternation (Red-Green-Red-Green Chop)
-        let sumRanges6 = 0, colorFlips = 0;
-        const recentSeq = candles.slice(-6);
-        recentSeq.forEach((sc, idx) => {
-            sumRanges6 += Math.max(sc.high - sc.low, rawStep);
-            if (idx > 0) {
-                const curDir = sc.close >= sc.open ? 1 : -1;
-                const prevDir = recentSeq[idx - 1].close >= recentSeq[idx - 1].open ? 1 : -1;
-                if (curDir !== prevDir) colorFlips++;
-            }
-        });
-        const netMove6 = recentSeq.length >= 2 ? Math.abs(lastC.close - recentSeq[0].open) : 0;
-        const rotationalEff6 = netMove6 / Math.max(sumRanges6, rawStep);
-
-        // 2. Check 3-Candle Execution Balance (Are both Buyers and Sellers pounding equally?)
-        const execTotal3c = totExecBuy + totExecSell;
-        const execImbalanceRatio = execTotal3c > 0 ? (Math.abs(totExecBuy - totExecSell) / execTotal3c) : 0;
-        const bothExecStrongAndEqual = (execTotal3c >= avgFlowVol * 1.2) && (execImbalanceRatio < 0.16);
-
-        // 3. Check if Live Price is still trapped inside the recent 5-candle overlapping box
-        const box5 = closedCandles.slice(-5);
-        const box5Hi = box5.length > 0 ? Math.max(...box5.map(x => x.high)) : lastC.high;
-        const box5Lo = box5.length > 0 ? Math.min(...box5.map(x => x.low)) : lastC.low;
-        const trappedInsideBox5 = (lastC.close <= box5Hi - domStep * 0.20) && (lastC.close >= box5Lo + domStep * 0.20);
-
-        let anchorBullScore = 0, anchorBearScore = 0;
-        let anchorSupportPx = null, anchorResistPx = null;
-
-        closed6.forEach((cc, cIdx) => {
-            const ccRange = Math.max(cc.high - cc.low, rawStep * 0.5);
-            const ccClosePos = (cc.close - cc.low) / ccRange;
-            const ccDelta = cc.delta || 0;
-            const ccRvol = (cc.volume || 0) / avgFlowVol;
-            const rWt = ccRvol < 0.65 ? 0.45 : (ccRvol >= 1.3 ? 1.30 : 1.0);
-            // Recency Decay: Oldest candle (0.25x) -> Most recent closed candle (1.0x) so old trend never blocks live reversal!
-            const recWt = 0.25 + (0.75 * ((cIdx + 1) / Math.max(1, closed6.length)));
-            const combWt = rWt * recWt;
-
-            const bullHeld = prevClosedC.close >= cc.low && lastC.close >= cc.low - domStep * 0.25;
-            const bearHeld = prevClosedC.close <= cc.high && lastC.close <= cc.high + domStep * 0.25;
-
-            if (bullHeld && ccDelta < -effCellBench * 0.35 && ccClosePos >= 0.55) {
-                anchorBullScore += Math.round(20 * combWt);
-                anchorSupportPx = anchorSupportPx === null ? cc.low : Math.min(anchorSupportPx, cc.low);
-            } else if (bearHeld && ccDelta > effCellBench * 0.35 && ccClosePos <= 0.45) {
-                anchorBearScore += Math.round(20 * combWt);
-                anchorResistPx = anchorResistPx === null ? cc.high : Math.max(anchorResistPx, cc.high);
-            } else if (bullHeld && ccDelta > effCellBench * 0.45 && cc.close > cc.open && ccClosePos >= 0.68) {
-                anchorBullScore += Math.round(14 * combWt);
-            } else if (bearHeld && ccDelta < -effCellBench * 0.45 && cc.close < cc.open && ccClosePos <= 0.32) {
-                anchorBearScore += Math.round(14 * combWt);
-            }
-        });
-
-        // Total Volume-Weighted Intact Absorption Power
-        const totBullAbsPower = intactBidAbsWeight
-            + Math.min(2.2, totIceBid / Math.max(effCellBench * 1.2, 1))
-            + Math.min(2.2, totAged10sBidAbs / Math.max(effCellBench * 1.2, 1));
-        const totBearAbsPower = intactAskAbsWeight
-            + Math.min(2.2, totIceAsk / Math.max(effCellBench * 1.2, 1))
-            + Math.min(2.2, totAged10sAskAbs / Math.max(effCellBench * 1.2, 1));
-
-        if (totBullAbsPower > totBearAbsPower) anchorBullScore += Math.min(30, Math.round(12 + (totBullAbsPower - totBearAbsPower) * 6));
-        else if (totBearAbsPower > totBullAbsPower) anchorBearScore += Math.min(30, Math.round(12 + (totBearAbsPower - totBullAbsPower) * 6));
-
-        if (sPocUp > sPocDn) anchorBullScore += 12;
-        else if (sPocDn > sPocUp) anchorBearScore += 12;
-
-        const isBigExpansionCandle = cRange >= avgCandleRange * 1.55;
-
-        // =========================================================================
-        // ZERO-LAG INDEPENDENT BULL vs BEAR POWER & LIVE IMBALANCE VERIFICATION
-        // =========================================================================
-        const minBookFloor = effCellBench * 1.25;
-        let liveDomFlowState = msSrvState;
-        if (liveDomFlowState === 'BULL' || (nearBidRest >= minBookFloor && nearBidRest > nearAskRest * 1.25 && msLiveDomDelta >= 0)) {
-            liveDomFlowState = 'BULL';
-        } else if (liveDomFlowState === 'BEAR' || (nearAskRest >= minBookFloor && nearAskRest > nearBidRest * 1.25 && msLiveDomDelta <= 0)) {
-            liveDomFlowState = 'BEAR';
-        }
-
-        let wall10sState = 'NEU';
-        if (aged10sPullDelta < -effCellBench * 0.16 || (aged10sAbsDelta > effCellBench * 0.30 && totBullAbsPower > totBearAbsPower)) wall10sState = 'BULL';
-        else if (aged10sPullDelta > effCellBench * 0.16 || (aged10sAbsDelta < -effCellBench * 0.30 && totBearAbsPower > totBullAbsPower)) wall10sState = 'BEAR';
-
-        const liveDeltaSig = Math.abs(lastC.delta || 0) >= effCellBench * 0.30;
-        const liveBullTakerStrong = liveDeltaSig && lastC.delta > 0 && lastC.close > curPoc && closePos >= 0.56;
-        const liveBearTakerStrong = liveDeltaSig && lastC.delta < 0 && lastC.close < curPoc && closePos <= 0.44;
-
-        let indBullPower = 0;
-        let indBearPower = 0;
-
-        // 1. Intact Absorption Power (Bid-Held vs Ask-Cap)
-        indBullPower += Math.min(34, Math.round(totBullAbsPower * 11));
-        indBearPower += Math.min(34, Math.round(totBearAbsPower * 11));
-
-        // 2. Broken / Liquidated Wall Power (Immediate reaction — no prevClosedC wait!)
-        if (reclaimBidCnt > 0) indBullPower += Math.min(20, Math.round(reclaimedBidWeight * 6));
-        if (reclaimAskCnt > 0) indBearPower += Math.min(20, Math.round(reclaimedAskWeight * 6));
-        if (brkAskCnt > 0 && rAskAbs === 0 && lastC.close > curPoc) indBullPower += Math.min(18, Math.round(brokenAskLiqWeight * 5));
-        if (brkBidCnt > 0 && rBidAbs === 0 && lastC.close < curPoc) indBearPower += Math.min(18, Math.round(brokenBidLiqWeight * 5));
-
-        // 3. >=10s Wall Pulls (Spoof / Vacuum)
-        if (aged10sPullDelta < -effCellBench * 0.16) indBullPower += 18;
-        else if (aged10sPullDelta > effCellBench * 0.16) indBearPower += 18;
-
-        // 4. Live Candle Taker Dominance & Displacement Sweeps (Zero-Lag Live Impulse!)
-        indBullPower += Math.min(16, dispBullLevels * 7);
-        indBearPower += Math.min(16, dispBearLevels * 7);
-        if (liveBullTakerStrong) indBullPower += 15;
-        if (liveBearTakerStrong) indBearPower += 15;
-        if (execImbalanceRatio >= 0.16) {
-            if (totExecBuy > totExecSell) indBullPower += Math.min(14, Math.round(execImbalanceRatio * 35));
-            else indBearPower += Math.min(14, Math.round(execImbalanceRatio * 35));
-        }
-
-        // 5. Recency-Weighted Closed Anchor & POC Control
-        indBullPower += Math.min(16, Math.round(anchorBullScore * 0.25));
-        indBearPower += Math.min(16, Math.round(anchorBearScore * 0.25));
-        if (lastC.close > curPoc + domStep * 0.20) indBullPower += 8;
-        if (lastC.close < curPoc - domStep * 0.20) indBearPower += 8;
-
-        // 6. Live Millisecond DOM Flow + 10s Alignment Bonus
-        if (liveDomFlowState === 'BULL') indBullPower += (wall10sState === 'BULL' ? 14 : 9);
-        else if (liveDomFlowState === 'BEAR') indBearPower += (wall10sState === 'BEAR' ? 14 : 9);
-
-        // Live Fresh Breakaway Detector: If live flow + absorption/pulling + POC align cleanly with ZERO intact opposite wall,
-        // decay stale opposing memory so reversals & breakouts fire IMMEDIATELY inside the candle!
-        const liveCleanBullBreakaway = (
-            (liveBullTakerStrong || (totBullAbsPower >= 1.2 && lastC.close > curPoc && closePos >= 0.56))
-            && rAskAbs === 0 && (wall10sState === 'BULL' || liveDomFlowState === 'BULL')
-            && curRvol >= 0.50
-        );
-        const liveCleanBearBreakaway = (
-            (liveBearTakerStrong || (totBearAbsPower >= 1.2 && lastC.close < curPoc && closePos <= 0.44))
-            && rBidAbs === 0 && (wall10sState === 'BEAR' || liveDomFlowState === 'BEAR')
-            && curRvol >= 0.50
-        );
-
-        if (liveCleanBullBreakaway && indBearPower > 0) indBearPower = Math.round(indBearPower * 0.58);
-        else if (liveCleanBearBreakaway && indBullPower > 0) indBullPower = Math.round(indBullPower * 0.58);
-
-        // =========================================================================
-        // OPPOSITION WEAKNESS & TWO-WAY SIDEWAYS FIGHT CHECK (FAST & CHOP-SAFE!)
-        // =========================================================================
-        const maxSidePower = Math.max(indBullPower, indBearPower, 1);
-        const minSidePower = Math.min(indBullPower, indBearPower);
-        const netPowerDiff = indBullPower - indBearPower;
-        const powerImbalanceRatio = Math.abs(netPowerDiff) / maxSidePower;
-
-        const sellingIsWeak = (
-            indBullPower >= 32
-            && indBearPower <= indBullPower * 0.56
-            && totBearAbsPower <= Math.max(0.90, totBullAbsPower * 0.50)
-            && dispBearLevels <= dispBullLevels
-        );
-
-        const buyingIsWeak = (
-            indBearPower >= 32
-            && indBullPower <= indBearPower * 0.56
-            && totBullAbsPower <= Math.max(0.90, totBearAbsPower * 0.50)
-            && dispBullLevels <= dispBearLevels
-        );
-
-        const isTwoWayEqualFight = !liveCleanBullBreakaway && !liveCleanBearBreakaway && (
-            (indBullPower >= 28 && indBearPower >= 28 && powerImbalanceRatio < 0.35)
-            || (totBullAbsPower >= 1.15 && totBearAbsPower >= 1.15 && Math.abs(totBullAbsPower - totBearAbsPower) < 0.90)
-            || (trappedInsideBox5 && rotationalEff6 < 0.24 && colorFlips >= 3 && powerImbalanceRatio < 0.42)
-            || (bothExecStrongAndEqual && trappedInsideBox5 && powerImbalanceRatio < 0.40)
-        );
-
-        // ZERO-LAG STAGE-1 / STAGE-2 SIGNALS (Fires live once price reclaims POC + leaves Absorption Wall — no 5m close lag!)
-        const bidHeldCloseConfirmed = (
-            sellingIsWeak && !isTwoWayEqualFight
-            && totBullAbsPower > totBearAbsPower + 0.45
-            && (lastC.close > curPoc || closePos >= 0.56 || prevClosedC.close > prevClosedC.open)
-            && (lowestValidBidHold === null || lastC.close > lowestValidBidHold + domStep * 0.25)
-        );
-        const askCapCloseConfirmed = (
-            buyingIsWeak && !isTwoWayEqualFight
-            && totBearAbsPower > totBullAbsPower + 0.45
-            && (lastC.close < curPoc || closePos <= 0.44 || prevClosedC.close < prevClosedC.open)
-            && (highestValidAskCap === null || lastC.close < highestValidAskCap - domStep * 0.25)
-        );
-
-        const bullSweepReject = !isTwoWayEqualFight && sellingIsWeak && lastC.low < prevSwingLow && lastC.close > prevSwingLow && (
-            bidHeldCloseConfirmed || reclaimBidCnt > 0 || (closePos >= 0.56 && totBullAbsPower >= 1.1 && aged10sPullDelta <= 0)
-        );
-        const bearSweepReject = !isTwoWayEqualFight && buyingIsWeak && lastC.high > prevSwingHigh && lastC.close < prevSwingHigh && (
-            askCapCloseConfirmed || reclaimAskCnt > 0 || (closePos <= 0.44 && totBearAbsPower >= 1.1 && aged10sPullDelta >= 0)
-        );
-
-        const bullBreakoutDrive = (
-            !isTwoWayEqualFight && sellingIsWeak
-            && lastC.high > prevSwingHigh && lastC.close > prevSwingHigh
-            && closePos >= 0.60 && (dispBullLevels > 0 || brkAskCnt > 0 || liveBullTakerStrong) && rAskAbs === 0
-            && (aged10sPullDelta < -effCellBench * 0.15 || msLiveDomDelta > 0 || nearBidRest >= nearAskRest * 1.15)
-        );
-        const bearBreakdownDrive = (
-            !isTwoWayEqualFight && buyingIsWeak
-            && lastC.low < prevSwingLow && lastC.close < prevSwingLow
-            && closePos <= 0.40 && (dispBearLevels > 0 || brkBidCnt > 0 || liveBearTakerStrong) && rBidAbs === 0
-            && (aged10sPullDelta > effCellBench * 0.15 || msLiveDomDelta < 0 || nearAskRest >= nearBidRest * 1.15)
-        );
-
-        const recentMacro = candles.slice(-30);
-        const r30Hi = Math.max(...recentMacro.map(x => x.high));
-        const r30Lo = Math.min(...recentMacro.map(x => x.low));
-        const r20Hi = r30Hi;
-        const r20Lo = r30Lo;
-        const r20Span = Math.max(r30Hi - r30Lo, rawStep);
-        const rangeLocation = (lastC.close - r30Lo) / r20Span;
-
-        let prevMajorHigh = -Infinity, prevMajorLow = Infinity;
-        for (let k = Math.max(0, candles.length - 30); k < candles.length - 1; k++) {
-            if (candles[k].high > prevMajorHigh) prevMajorHigh = candles[k].high;
-            if (candles[k].low < prevMajorLow) prevMajorLow = candles[k].low;
-        }
-        const cdh = dayLevels.cdh || r30Hi;
-        const cdl = dayLevels.cdl || r30Lo;
-        const pdh = dayLevels.pdh || null;
-        const pdl = dayLevels.pdl || null;
-
-        const nearDayHigh = (Math.abs(lastC.high - cdh) <= domStep * 3.5) || (pdh && Math.abs(lastC.high - pdh) <= domStep * 4.0);
-        const nearDayLow = (Math.abs(lastC.low - cdl) <= domStep * 3.5) || (pdl && Math.abs(lastC.low - pdl) <= domStep * 4.0);
-        const sweptMajorHigh = candles.length > 3 && lastC.high >= prevMajorHigh - domStep * 0.5;
-        const sweptMajorLow = candles.length > 3 && lastC.low <= prevMajorLow + domStep * 0.5;
-
-        let activeHighPoolLbl = sweptMajorHigh ? `MAJOR-HI(${prevMajorHigh.toFixed(dec)})` : `6C-HI(${prevSwingHigh.toFixed(dec)})`;
-        if (pdh && Math.abs(lastC.high - pdh) <= domStep * 4.0) activeHighPoolLbl = `PDH(${pdh.toFixed(dec)})`;
-        else if (Math.abs(lastC.high - cdh) <= domStep * 3.5) activeHighPoolLbl = `DAY-HI(${cdh.toFixed(dec)})`;
-
-        let activeLowPoolLbl = sweptMajorLow ? `MAJOR-LO(${prevMajorLow.toFixed(dec)})` : `6C-LO(${prevSwingLow.toFixed(dec)})`;
-        if (pdl && Math.abs(lastC.low - pdl) <= domStep * 4.0) activeLowPoolLbl = `PDL(${pdl.toFixed(dec)})`;
-        else if (Math.abs(lastC.low - cdl) <= domStep * 3.5) activeLowPoolLbl = `DAY-LO(${cdl.toFixed(dec)})`;
-
         const oiActive = oiState.active && (Date.now() - oiState.updatedAt < 30000);
         const oiDeltaVal = oiActive ? oiState.oiDelta : 0;
+        const oiMode = oiActive ? (oiState.consistency || 'FLAT') : 'STANDBY';
+        const oiUnwinding = oiActive && oiDeltaVal < 0 && (oiMode === 'CONSISTENT_DOWN' || oiMode === 'MILD_DOWN');
+        const oiBuilding = oiActive && oiDeltaVal > 0 && (oiMode === 'CONSISTENT_UP' || oiMode === 'MILD_UP');
+        const oiTxt = oiActive
+            ? `OI:${oiDeltaVal >= 0 ? '+' : ''}${fmt(oiDeltaVal)}(${oiBuilding ? 'Build' : (oiUnwinding ? 'Unwind' : 'Flat')})`
+            : 'OI:SYNC';
 
-        const isBullExhaustionTrap = (
-            bearSweepReject
-            || askCapCloseConfirmed
-            || (!isTwoWayEqualFight && buyingIsWeak && lastC.delta > effCellBench * 0.45 && closePos <= 0.40 && rAskAbs > rBidAbs)
-        );
-
-        const isBearExhaustionTrap = (
-            bullSweepReject
-            || bidHeldCloseConfirmed
-            || (!isTwoWayEqualFight && sellingIsWeak && lastC.delta < -effCellBench * 0.45 && closePos >= 0.60 && rBidAbs > rAskAbs)
-        );
-
-        const instBullDrive = (
-            bullBreakoutDrive || (
-                !isTwoWayEqualFight && sellingIsWeak && !isBullExhaustionTrap
-                && (dispBullLevels > dispBearLevels || aged10sPullDelta < -effCellBench * 0.18 || liveBullTakerStrong)
-                && lastC.close > curPoc + domStep * 0.20 && closePos >= 0.58
-            )
-        );
-
-        const instBearDrive = (
-            bearBreakdownDrive || (
-                !isTwoWayEqualFight && buyingIsWeak && !isBearExhaustionTrap
-                && (dispBearLevels > dispBullLevels || aged10sPullDelta > effCellBench * 0.18 || liveBearTakerStrong)
-                && lastC.close < curPoc - domStep * 0.20 && closePos <= 0.42
-            )
-        );
-
-        const clusterLongBuildup = (indBullPower >= indBearPower + 12) && !instBearDrive && !askCapCloseConfirmed;
-        const clusterShortBuildup = (indBearPower >= indBullPower + 12) && !instBullDrive && !bidHeldCloseConfirmed;
-
-        const atKeyHighZone = (lastC.high >= prevSwingHigh || sweptMajorHigh || nearDayHigh);
-        const atKeyLowZone = (lastC.low <= prevSwingLow || sweptMajorLow || nearDayLow);
-
-        const whaleStopHuntBullInit = !isTwoWayEqualFight && sellingIsWeak && (
-            reclaimBidCnt > 0 || (
-                brkBidCnt > 0 && bidHeldCloseConfirmed
-                && recentBidAbsIdx >= structSet.length - 2
-                && lastC.close > curPoc && closePos >= 0.55
-            )
-        );
-        const whaleStopHuntBearInit = !isTwoWayEqualFight && buyingIsWeak && (
-            reclaimAskCnt > 0 || (
-                brkAskCnt > 0 && askCapCloseConfirmed
-                && recentAskAbsIdx >= structSet.length - 2
-                && lastC.close < curPoc && closePos <= 0.45
-            )
-        );
-
-        const liquidatedBidCascadeBear = !isTwoWayEqualFight && buyingIsWeak && (
-            brkBidCnt > 0 && !bidHeldCloseConfirmed && !whaleStopHuntBullInit
-            && rBidAbs === 0 && lastC.close < curPoc && closePos <= 0.45
-        );
-        const liquidatedAskSqueezeBull = !isTwoWayEqualFight && sellingIsWeak && (
-            brkAskCnt > 0 && !askCapCloseConfirmed && !whaleStopHuntBearInit
-            && rAskAbs === 0 && lastC.close > curPoc && closePos >= 0.55
-        );
-
-        const spoofSupportsBull = (aged10sPullDelta < -effCellBench * 0.18 || (msLiveDomDelta > effCellBench * 0.25 && nearBidRest > nearAskRest * 1.2));
-        const spoofSupportsBear = (aged10sPullDelta > effCellBench * 0.18 || (msLiveDomDelta < -effCellBench * 0.25 && nearAskRest > nearBidRest * 1.2));
-
-        const stage2BullConfirmed = !isTwoWayEqualFight && sellingIsWeak && (bidHeldCloseConfirmed || whaleStopHuntBullInit) && spoofSupportsBull;
-        const stage2BearConfirmed = !isTwoWayEqualFight && buyingIsWeak && (askCapCloseConfirmed || whaleStopHuntBearInit) && spoofSupportsBear;
-
-        const comboHighFakeSweepShort = !isTwoWayEqualFight && buyingIsWeak && !bullBreakoutDrive && (
-            whaleStopHuntBearInit || bearSweepReject || (atKeyHighZone && stage2BearConfirmed)
-        );
-        const comboLowFakeSweepLong = !isTwoWayEqualFight && sellingIsWeak && !bearBreakdownDrive && (
-            whaleStopHuntBullInit || bullSweepReject || (atKeyLowZone && stage2BullConfirmed)
-        );
-        const comboHighRealBreakoutLong = !isTwoWayEqualFight && sellingIsWeak && (bullBreakoutDrive || liquidatedAskSqueezeBull);
-        const comboLowRealBreakdownShort = !isTwoWayEqualFight && buyingIsWeak && (bearBreakdownDrive || liquidatedBidCascadeBear);
-
-        // Determine Active Market Context Regime & Dynamic Multipliers
-        let activeRegime = 'SIDEWAYS_TWO_WAY_CLUSTER_FIGHT';
-        let wWall = 1.0, wAnchor = 1.0, wPull10s = 1.0, wMsDom = 0.8, wDisp = 1.0;
-
-        if (isTwoWayEqualFight) {
-            activeRegime = `SIDEWAYS_CLUSTER_FIGHT (Bulls:${indBullPower} vs Bears:${indBearPower} | Imb:${Math.round(powerImbalanceRatio * 100)}%)`;
-            wWall = 0.8; wPull10s = 0.6; wMsDom = 0.4; wDisp = 0.7; wAnchor = 0.7;
-        } else if (whaleStopHuntBullInit || whaleStopHuntBearInit) {
-            activeRegime = whaleStopHuntBullInit ? `WHALE_STOP_HUNT_RECLAIM_LONG` : `WHALE_STOP_HUNT_REJECT_SHORT`;
-            wWall = 2.0; wPull10s = 2.0; wMsDom = 1.4; wDisp = 1.5; wAnchor = 0.6;
-        } else if (stage2BullConfirmed || stage2BearConfirmed || comboHighFakeSweepShort || comboLowFakeSweepLong) {
-            activeRegime = (stage2BearConfirmed || comboHighFakeSweepShort) ? `IMBALANCE_ABS_PLUS_SPOOF_SHORT` : `IMBALANCE_ABS_PLUS_SPOOF_LONG`;
-            wWall = 1.9; wPull10s = 1.9; wMsDom = 1.4; wDisp = 1.4; wAnchor = 0.7;
-        } else if (comboHighRealBreakoutLong || comboLowRealBreakdownShort || instBullDrive || instBearDrive) {
-            activeRegime = (comboHighRealBreakoutLong || instBullDrive) ? `ONE_WAY_BULL_IMBALANCE_DRIVE` : `ONE_WAY_BEAR_IMBALANCE_DRIVE`;
-            wPull10s = 1.9; wDisp = 1.9; wMsDom = 1.4; wWall = 1.4; wAnchor = 1.0;
-        } else if (sellingIsWeak) {
-            activeRegime = `BULL_IMBALANCE_BUILDING (Sellers Weak:${indBearPower} vs Bulls:${indBullPower})`;
-            wWall = 1.5; wAnchor = 1.2; wPull10s = 1.3; wMsDom = 0.9;
-        } else if (buyingIsWeak) {
-            activeRegime = `BEAR_IMBALANCE_BUILDING (Buyers Weak:${indBullPower} vs Bears:${indBearPower})`;
-            wWall = 1.5; wAnchor = 1.2; wPull10s = 1.3; wMsDom = 0.9;
-        }
-
-        // Component 1: Volume-Weighted Intact Absorption Score
-        let dynWallPts = 0;
-        if (totBullAbsPower > totBearAbsPower) {
-            dynWallPts = Math.min(36, Math.round((8 + (totBullAbsPower - totBearAbsPower) * 6.5) * wWall));
-        } else if (totBearAbsPower > totBullAbsPower) {
-            dynWallPts = -Math.min(36, Math.round((8 + (totBearAbsPower - totBullAbsPower) * 6.5) * wWall));
-        }
-
-        // Component 2: Broken / Liquidated Wall Memory Score
-        let brkWallPts = 0;
-        let brkWallState = 'NEU';
-        let brkWallLbl = 'NoBrokenWalls';
-        if (whaleStopHuntBullInit) {
-            brkWallPts = Math.min(22, Math.round(10 + (reclaimedBidWeight + brokenBidLiqWeight) * 4.0));
-            brkWallState = 'BULL'; brkWallLbl = `🔥WhaleStopHuntReclaim(+${brkWallPts}pt)`;
-        } else if (whaleStopHuntBearInit) {
-            brkWallPts = -Math.min(22, Math.round(10 + (reclaimedAskWeight + brokenAskLiqWeight) * 4.0));
-            brkWallState = 'BEAR'; brkWallLbl = `🔥WhaleStopHuntReject(${brkWallPts}pt)`;
-        } else if (liquidatedBidCascadeBear) {
-            brkWallPts = -Math.min(20, Math.round(8 + brokenBidLiqWeight * 4.5));
-            brkWallState = 'BEAR'; brkWallLbl = `💔BidWallLiquidated(${brkBidCnt}x | ${brkWallPts}pt)`;
-        } else if (liquidatedAskSqueezeBull) {
-            brkWallPts = Math.min(20, Math.round(8 + brokenAskLiqWeight * 4.5));
-            brkWallState = 'BULL'; brkWallLbl = `💔AskWallLiquidated(${brkAskCnt}x | +${brkWallPts}pt)`;
-        } else if (brkBidCnt > 0 || brkAskCnt > 0) {
-            brkWallLbl = `BrkBid:${brkBidCnt} / BrkAsk:${brkAskCnt}`;
-        }
-
-        // Component 3: Surviving 6c Anchor & POC Migration Score
-        let locState = 'NEU';
-        let pocStructPts = 0;
-        if (lastC.close > curPoc && prevClosedC.close >= prevPoc) { pocStructPts += 10; locState = 'BULL'; }
-        else if (lastC.close < curPoc && prevClosedC.close <= prevPoc) { pocStructPts -= 10; locState = 'BEAR'; }
-        if (sPocUp > sPocDn) pocStructPts += 6;
-        else if (sPocDn > sPocUp) pocStructPts -= 6;
-
-        const rawAnchorDiff = Math.max(-16, Math.min(16, Math.round((anchorBullScore - anchorBearScore) * 0.35)));
-        let dynAnchorPts = Math.round((rawAnchorDiff + pocStructPts) * wAnchor);
-
-        // Component 4: >=10s Wall Pull / Absorption Score (Anchored to Pull Delta, NOT live candle color!)
-        let dynPull10sPts = 0;
-        if (wall10sState === 'BULL') dynPull10sPts = Math.min(24, Math.round(11 * wPull10s));
-        else if (wall10sState === 'BEAR') dynPull10sPts = -Math.min(24, Math.round(11 * wPull10s));
-
-        // Component 5: Displacement & Sweep Score
-        let dispVsTrapState = 'NEU';
-        let deltaState = 'NEU';
-        let baseTrigPts = 0;
-        if (comboLowFakeSweepLong || comboHighRealBreakoutLong) baseTrigPts += 14;
-        else if (comboHighFakeSweepShort || comboLowRealBreakdownShort) baseTrigPts -= 14;
-
-        if (dispBullLevels > dispBearLevels) { baseTrigPts += 8; dispVsTrapState = 'BULL'; }
-        else if (dispBearLevels > dispBullLevels) { baseTrigPts -= 8; dispVsTrapState = 'BEAR'; }
-
-        if (isBearExhaustionTrap) { baseTrigPts += 8; deltaState = 'BULL'; }
-        else if (isBullExhaustionTrap) { baseTrigPts -= 8; deltaState = 'BEAR'; }
-        else if (instBullDrive) { baseTrigPts += 8; deltaState = 'BULL'; }
-        else if (instBearDrive) { baseTrigPts -= 8; deltaState = 'BEAR'; }
-        let dynTrigPts = Math.max(-24, Math.min(24, Math.round(baseTrigPts * wDisp)));
-
-        // Component 6: Live Millisecond DOM Flow Score
-        let baseLiveDomPts = 0;
-        if (liveDomFlowState === 'BULL') baseLiveDomPts += 8;
-        else if (liveDomFlowState === 'BEAR') baseLiveDomPts -= 8;
-        if (smtState.bias === 1) baseLiveDomPts += 4;
-        else if (smtState.bias === -1) baseLiveDomPts -= 4;
-        let dynLiveDomPts = Math.max(-16, Math.min(16, Math.round(baseLiveDomPts * wMsDom)));
-
-        // Component 7: Open Interest (OIΔ) Synergy (Anchored to Net Orderflow Imbalance, NEVER flips on 1s candle color!)
-        let oiPts = 0;
-        let oiVerdictTxt = 'OI:STANDBY';
-        let oiStateBadge = 'NEU';
-        const coreOrderflowSum = dynWallPts + brkWallPts + dynAnchorPts + dynPull10sPts + dynTrigPts + dynLiveDomPts;
-
-        if (oiActive) {
-            const cMode = oiState.consistency || 'FLAT';
-            const upS = oiState.upSteps || 0;
-            const dnS = oiState.downSteps || 0;
-            const sigOiCut = Math.max(oiState.oi * 0.000015, rawStep * 0.30);
-            const isStrongConsistent = (cMode === 'CONSISTENT_UP' || cMode === 'CONSISTENT_DOWN') && Math.abs(oiDeltaVal) >= sigOiCut;
-            const isMildConsistent = (cMode === 'MILD_UP' || cMode === 'MILD_DOWN') && Math.abs(oiDeltaVal) >= sigOiCut * 0.5;
-            const dStr = `${oiDeltaVal >= 0 ? '+' : ''}${fmt(oiDeltaVal)}[${upS}↑/${dnS}↓]`;
-
-            if (cMode === 'CONSISTENT_UP' || cMode === 'MILD_UP') {
-                const mult = isStrongConsistent ? 1.0 : (isMildConsistent ? 0.6 : 0.3);
-                if (isTwoWayEqualFight) {
-                    oiVerdictTxt = `📈OIΔ:${dStr}(2-WayClusterBuild⚪)`;
-                } else if (buyingIsWeak && coreOrderflowSum <= -12) {
-                    oiPts = -Math.round(14 * mult); oiStateBadge = 'BEAR';
-                    oiVerdictTxt = `📈OIΔ:${dStr}(ShortImbalanceBuild🔴)`;
-                } else if (sellingIsWeak && coreOrderflowSum >= 12) {
-                    oiPts = Math.round(14 * mult); oiStateBadge = 'BULL';
-                    oiVerdictTxt = `📈OIΔ:${dStr}(LongImbalanceBuild🟢)`;
-                } else {
-                    oiVerdictTxt = `📈OIΔ:${dStr}(PositionsAdding⚪)`;
-                }
-            } else if (cMode === 'CONSISTENT_DOWN' || cMode === 'MILD_DOWN') {
-                const mult = isStrongConsistent ? 1.0 : (isMildConsistent ? 0.6 : 0.3);
-                if (isTwoWayEqualFight) {
-                    oiVerdictTxt = `📉OIΔ:${dStr}(ChopUnwind⚪)`;
-                } else if (sellingIsWeak && (bidHeldCloseConfirmed || whaleStopHuntBullInit)) {
-                    oiPts = Math.round(10 * mult); oiStateBadge = 'BULL';
-                    oiVerdictTxt = `📉OIΔ:${dStr}(StopHuntAbsorbed🟢)`;
-                } else if (buyingIsWeak && (askCapCloseConfirmed || whaleStopHuntBearInit)) {
-                    oiPts = -Math.round(10 * mult); oiStateBadge = 'BEAR';
-                    oiVerdictTxt = `📉OIΔ:${dStr}(ShortSqueezeCapped🔴)`;
-                } else {
-                    oiVerdictTxt = `📉OIΔ:${dStr}(PositionUnwind⚪)`;
-                }
-            } else {
-                oiVerdictTxt = `⚖️OIΔ:${dStr}(ChoppyOI⚪)`;
-            }
-        }
-
-        let rawNetPts = coreOrderflowSum + oiPts;
-
-        // =========================================================================
-        // THE ANTI-TRAP IMBALANCE GATE (BLOCKS ALL SIGNALS DURING TWO-WAY FIGHT!)
-        // =========================================================================
-        // 1. If Both Buyers & Sellers are strong (isTwoWayEqualFight), compress score into [-16, +16] so it NEVER triggers Long/Short!
-        if (isTwoWayEqualFight) {
-            rawNetPts = Math.max(-16, Math.min(16, Math.round(rawNetPts * 0.32)));
-        }
-        // 2. If Bull score is positive, but Selling is NOT weak (Sellers still have >52% of Bull power), cap below +24 (No Confirmed Long!)
-        else if (rawNetPts > 24 && !sellingIsWeak) {
-            rawNetPts = 22;
-        }
-        // 3. If Bear score is negative, but Buying is NOT weak (Buyers still have >52% of Bear power), cap above -24 (No Confirmed Short!)
-        else if (rawNetPts < -24 && !buyingIsWeak) {
-            rawNetPts = -22;
-        }
-
-        // =========================================================================
-        // ORDERFLOW DENSITY MEMORY + COUNTER-FLOW MEASURE + ANTI-FLICKER LATCH
-        // =========================================================================
-        const densWin = candles.slice(-16);
-        let waveBullDens = 0, waveBearDens = 0;
-        let recBullDens = 0, recBearDens = 0;
-        const bullHeavyList = [], bearHeavyList = [];
-
-        densWin.forEach((dc, idx) => {
-            const dVol = dc.volume || 0;
-            const volNorm = dVol / Math.max(avgFlowVol, 0.001);
-            const buySh = dVol > 0 ? (dc.buy_volume || 0) / dVol : 0.5;
-            const sellSh = 1 - buySh;
-            const dSpan = Math.max(dc.high - dc.low, rawStep);
-            const dClosePos = (dc.close - dc.low) / dSpan;
-            const bodyEff = Math.abs(dc.close - dc.open) / dSpan;
-            const dDelta = dc.delta || 0;
-
-            // Measure true institutional density (Volume * Dominance * Price Result + Absorption Effort-vs-Result)
-            let cBullD = volNorm * (buySh >= 0.52 ? buySh * 1.4 : buySh * 0.75) * (dc.close >= dc.open ? (1 + bodyEff * 0.75) : 0.60);
-            let cBearD = volNorm * (sellSh >= 0.52 ? sellSh * 1.4 : sellSh * 0.75) * (dc.close <= dc.open ? (1 + bodyEff * 0.75) : 0.60);
-
-            // Absorption density credit: heavy negative delta closing high = Bull density; heavy positive delta closing low = Bear density
-            if (dDelta < -effCellBench * 0.35 && dClosePos >= 0.56) cBullD += volNorm * 0.85;
-            if (dDelta > effCellBench * 0.35 && dClosePos <= 0.44) cBearD += volNorm * 0.85;
-
-            const ageWt = 0.55 + (0.45 * ((idx + 1) / Math.max(1, densWin.length)));
-            waveBullDens += cBullD * ageWt;
-            waveBearDens += cBearD * ageWt;
-
-            if (cBullD >= 0.9) bullHeavyList.push(cBullD);
-            if (cBearD >= 0.9) bearHeavyList.push(cBearD);
-
-            if (idx >= densWin.length - 3) {
-                const rWt = (idx === densWin.length - 1) ? 1.0 : ((idx === densWin.length - 2) ? 0.75 : 0.50);
-                recBullDens += cBullD * rWt;
-                recBearDens += cBearD * rWt;
-            }
-        });
-
-        // Add Live Structural Orderflow Density (Intact Absorption + Broken Walls + 10s Pulls + Displacement — NOT 1s msΔ flicker!)
-        const liveStructBullD = (totBullAbsPower * 0.85) + (dispBullLevels * 0.55) + (reclaimBidCnt * 0.80) + (brkAskCnt > 0 && rAskAbs === 0 ? 0.65 : 0) + (aged10sPullDelta < -effCellBench * 0.16 ? 0.55 : 0);
-        const liveStructBearD = (totBearAbsPower * 0.85) + (dispBearLevels * 0.55) + (reclaimAskCnt * 0.80) + (brkBidCnt > 0 && rBidAbs === 0 ? 0.65 : 0) + (aged10sPullDelta > effCellBench * 0.16 ? 0.55 : 0);
-
-        recBullDens += liveStructBullD;
-        recBearDens += liveStructBearD;
-        waveBullDens += liveStructBullD * 0.65;
-        waveBearDens += liveStructBearD * 0.65;
-
-        const waveTotalD = Math.max(waveBullDens + waveBearDens, 0.01);
-        const waveBullPct = Math.round((waveBullDens / waveTotalD) * 100);
-        const waveBearPct = 100 - waveBullPct;
-
-        const recTotalD = Math.max(recBullDens + recBearDens, 0.01);
-        const recBullPct = Math.round((recBullDens / recTotalD) * 100);
-        const recBearPct = 100 - recBullPct;
-
-        // Top-3 heavy impulse average density of each side (Memory of how strong the prior heavy wave really was)
-        bullHeavyList.sort((a, b) => b - a);
-        bearHeavyList.sort((a, b) => b - a);
-        const peakBullWaveD = bullHeavyList.length > 0 ? bullHeavyList.slice(0, 3).reduce((a, b) => a + b, 0) : Math.max(waveBullDens * 0.35, 1.0);
-        const peakBearWaveD = bearHeavyList.length > 0 ? bearHeavyList.slice(0, 3).reduce((a, b) => a + b, 0) : Math.max(waveBearDens * 0.35, 1.0);
-
-        // Dominant Wave Side & Counter-Orderflow Break Ratio
-        const waveSpreadPct = Math.abs(waveBullPct - waveBearPct);
-        let domWaveSide = (waveBullPct >= 56) ? 'BULL' : ((waveBearPct >= 56) ? 'BEAR' : 'SIDEWAYS');
-
-        // Measure Counter-Orderflow Density against the Dominant Heavy Wave
-        let counterDensityPct = 0;
-        if (domWaveSide === 'BEAR') {
-            counterDensityPct = Math.min(180, Math.round((recBullDens / Math.max(peakBearWaveD, 1.0)) * 100));
-        } else if (domWaveSide === 'BULL') {
-            counterDensityPct = Math.min(180, Math.round((recBearDens / Math.max(peakBullWaveD, 1.0)) * 100));
-        } else {
-            counterDensityPct = Math.min(100, Math.round((Math.min(waveBullDens, waveBearDens) / Math.max(waveBullDens, waveBearDens, 0.01)) * 100));
-        }
-
-        // Dominant Impulse Reference Levels (for Breaker / Origin tracking)
-        const impSample = candles.slice(-24);
-        let impDir = domWaveSide === 'SIDEWAYS' ? 'NONE' : domWaveSide;
-        let impIdx = -1, impOriginPx = null, impBreakerPx = null, impAvgVol = avgFlowVol;
-        for (let k = impSample.length - 1; k >= 0; k--) {
-            const ic = impSample[k];
-            const icVol = ic.volume || 0;
-            const icBody = Math.abs(ic.close - ic.open);
-            const icDelta = ic.delta || 0;
-            if (icVol >= avgFlowVol * 1.10 && icBody >= Math.max(avgCandleRange * 0.60, domStep * 1.3) && Math.abs(icDelta) >= Math.max(icVol * 0.12, effCellBench * 0.30)) {
-                const dir = (ic.close > ic.open && icDelta > 0) ? 'BULL' : ((ic.close < ic.open && icDelta < 0) ? 'BEAR' : 'NONE');
-                if (dir !== 'NONE') {
-                    impDir = dir;
-                    impIdx = k;
-                    impBreakerPx = ic.poc != null ? ic.poc : (ic.open + ic.close) * 0.5;
-                    impOriginPx = dir === 'BULL' ? Math.min(ic.open, ic.low) : Math.max(ic.open, ic.high);
-                    impAvgVol = icVol;
-                    break;
-                }
-            }
-        }
-        const candlesSinceImp = impIdx >= 0 ? (impSample.length - 1 - impIdx) : 99;
         const htfBias = (htfFlow && htfFlow.bias) ? htfFlow.bias : 'NEU';
         const htfLbl = (htfFlow && htfFlow.label) ? htfFlow.label : 'HTF:SYNC';
 
-        // Density-Driven Market Classification:
-        // 1. SIDEWAYS / ACCUMULATION: Equal density maintained on both sides!
-        const isDensityAccumulation = (
-            (waveSpreadPct <= 12 && Math.abs(recBullPct - recBearPct) <= 18)
-            || (isTwoWayEqualFight && waveSpreadPct <= 18)
+        const sortBest = arr => arr.slice().sort((a, b) => (a.age - b.age) || (b.vol - a.vol));
+        const bestConfBid = sortBest(confirmedBidWalls.concat(reclaimedBidWalls))[0] || null;
+        const bestConfAsk = sortBest(confirmedAskWalls.concat(reclaimedAskWalls))[0] || null;
+        const bestAbsBid = sortBest(absorbingBidWalls)[0] || null;
+        const bestAbsAsk = sortBest(absorbingAskWalls)[0] || null;
+        const bestBrkBid = sortBest(brokenBidWalls)[0] || null;
+        const bestBrkAsk = sortBest(brokenAskWalls)[0] || null;
+
+        const allMags = nakedPocs.map(n => ({ p: n.price, lbl: `nPOC:${n.price.toFixed(dec)}` }))
+            .concat(unfinishedLevels.map(u => ({ p: u.price, lbl: `${u.type}:${u.price.toFixed(dec)}` })));
+        const magAbove = allMags.filter(m => m.p > lastC.close).sort((a, b) => a.p - b.p)[0] || null;
+        const magBelow = allMags.filter(m => m.p < lastC.close).sort((a, b) => b.p - a.p)[0] || null;
+
+        // =========================================================================
+        // BEAT 1 (ORIGIN TRAP) + BEAT 2 (IGNITION & FAKE FILTER) + BEAT 3 (TREND LOCK)
+        // 100% LTF Zero-Lag & Mirror-Symmetrical (HTF Never Blocks!)
+        // =========================================================================
+        const hasBullSmt = smtState.bias === 1;
+        const hasBearSmt = smtState.bias === -1;
+
+        const bullOriginTrap = (bestConfBid !== null) || (reclaimedBidWalls.length > 0) || hasBullSmt || (bestBrkAsk !== null && lastC.close > bestBrkAsk.price + domStep * 0.4);
+        const bearOriginTrap = (bestConfAsk !== null) || (reclaimedAskWalls.length > 0) || hasBearSmt || (bestBrkBid !== null && lastC.close < bestBrkBid.price - domStep * 0.4);
+
+        const recent6Low = Math.min(...candles.slice(-6).map(x => x.low));
+        const recent6High = Math.max(...candles.slice(-6).map(x => x.high));
+        const bullOriginPx = bestConfBid ? bestConfBid.price : (hasBullSmt && smtState.invalidPx ? smtState.invalidPx : (bestBrkAsk ? bestBrkAsk.price : recent6Low));
+        const bearOriginPx = bestConfAsk ? bestConfAsk.price : (hasBearSmt && smtState.invalidPx ? smtState.invalidPx : (bestBrkBid ? bestBrkBid.price : recent6High));
+
+        let bullOriginTag = bestConfBid ? `BID-HELD@${bestConfBid.price.toFixed(dec)}` : (hasBullSmt ? 'SWING-SMT' : 'ASK-LIQ');
+        let bearOriginTag = bestConfAsk ? `ASK-CAP@${bestConfAsk.price.toFixed(dec)}` : (hasBearSmt ? 'SWING-SMT' : 'BID-LIQ');
+        if (reclaimedBidWalls.length > 0) bullOriginTag = `STOP-HUNT-BID@${reclaimedBidWalls[0].price.toFixed(dec)}`;
+        if (reclaimedAskWalls.length > 0) bearOriginTag = `STOP-HUNT-ASK@${reclaimedAskWalls[0].price.toFixed(dec)}`;
+
+        const fakeBullSpike = (
+            lastC.close > lastC.open
+            && !hasBullSmt && !bestConfBid && reclaimedBidWalls.length === 0
+            && (bestConfAsk !== null || (oiUnwinding && dispBullLevels === 0) || (curRvol < 0.80 && lastC.delta < effCellBench * 0.25))
+        );
+        const fakeBearDump = (
+            lastC.close < lastC.open
+            && !hasBearSmt && !bestConfAsk && reclaimedAskWalls.length === 0
+            && (bestConfBid !== null || (oiUnwinding && dispBearLevels === 0) || (curRvol < 0.80 && lastC.delta > -effCellBench * 0.25))
         );
 
-        // 2. REAL REVERSAL: Counter-orderflow density is >= 85% of prior heavy wave + real Absorption/Shift!
-        const realBullReversal = (
-            domWaveSide === 'BEAR' && !isDensityAccumulation
-            && counterDensityPct >= 85
-            && recBullPct >= 58 && rAskAbs === 0
-            && (totBullAbsPower >= 1.10 || dispBullLevels > 0 || whaleStopHuntBullInit || reclaimBidCnt > 0)
-            && (lastC.close > curPoc || (impBreakerPx !== null && lastC.close > impBreakerPx))
+        const bullMomentum = (
+            (dispBullLevels > dispBearLevels)
+            || (aged10sPullDelta < -effCellBench * 0.20)
+            || (lastC.delta >= effCellBench * 0.35 && curRvol >= 1.0 && closePos >= 0.58)
+            || (reclaimedBidWalls.length > 0 && lastC.close >= curPoc)
         );
-        const realBearReversal = (
-            domWaveSide === 'BULL' && !isDensityAccumulation
-            && counterDensityPct >= 85
-            && recBearPct >= 58 && rBidAbs === 0
-            && (totBearAbsPower >= 1.10 || dispBearLevels > 0 || whaleStopHuntBearInit || reclaimAskCnt > 0)
-            && (lastC.close < curPoc || (impBreakerPx !== null && lastC.close < impBreakerPx))
+        const bearMomentum = (
+            (dispBearLevels > dispBullLevels)
+            || (aged10sPullDelta > effCellBench * 0.20)
+            || (lastC.delta <= -effCellBench * 0.35 && curRvol >= 1.0 && closePos <= 0.42)
+            || (reclaimedAskWalls.length > 0 && lastC.close <= curPoc)
         );
 
-        // 3. RETEST (PULLBACK): Dominant heavy wave is intact, counter-orderflow density is TOO WEAK (< 75%) to break it!
-        const isBearTrendRetesting = (
-            domWaveSide === 'BEAR' && !realBullReversal && !isDensityAccumulation
-            && counterDensityPct < 75
-            && (rawNetPts > 0 || lastC.close > lastC.open || recBullPct >= 50)
-        );
-        const isBullTrendRetesting = (
-            domWaveSide === 'BULL' && !realBearReversal && !isDensityAccumulation
-            && counterDensityPct < 75
-            && (rawNetPts < 0 || lastC.close < lastC.open || recBearPct >= 50)
-        );
+        const bullOiOk = !oiUnwinding || reclaimedBidWalls.length > 0 || hasBullSmt || (bestConfBid && bestConfBid.x >= 2.8);
+        const bearOiOk = !oiUnwinding || reclaimedAskWalls.length > 0 || hasBearSmt || (bestConfAsk && bestConfAsk.x >= 2.8);
 
-        // Adjust rawNetPts using Orderflow Density Memory so 1-tick noise can NEVER overpower heavy prior density!
-        let densityScore = Math.round(((waveBullPct - 50) * 0.85) + ((recBullPct - 50) * 0.75));
-        let blendedPts = Math.round(rawNetPts * 0.55 + densityScore * 0.45);
+        const bullAbovePoc = (lastC.close > curPoc) || (lastC.close >= curPoc && closePos >= 0.60);
+        const bearBelowPoc = (lastC.close < curPoc) || (lastC.close <= curPoc && closePos <= 0.40);
 
-        let marketPhase = 'SIDEWAYS_ACCUMULATION';
-        let blockLongReason = null;
-        let blockShortReason = null;
+        const bullIgnition = bullOriginTrap && bullMomentum && bullOiOk && !bestConfAsk && !fakeBullSpike && bullAbovePoc;
+        const bearIgnition = bearOriginTrap && bearMomentum && bearOiOk && !bestConfBid && !fakeBearDump && bearBelowPoc;
 
-        if (isDensityAccumulation) {
-            marketPhase = 'SIDEWAYS_EQUAL_DENSITY_ACCUMULATION';
-            blendedPts = Math.max(-15, Math.min(15, Math.round(blendedPts * 0.30)));
-        } else if (realBullReversal) {
-            marketPhase = 'REAL_REVERSAL_BULL_BREAKOUT';
-            blendedPts = Math.max(46, Math.abs(blendedPts) + 14);
-        } else if (realBearReversal) {
-            marketPhase = 'REAL_REVERSAL_BEAR_BREAKDOWN';
-            blendedPts = -Math.max(46, Math.abs(blendedPts) + 14);
-        } else if (isBearTrendRetesting) {
-            marketPhase = 'BEAR_TREND_RETESTING_WEAK_BOUNCE';
-            blockLongReason = `RETEST ONLY (Bear Wave:${waveBearPct}% vs Weak Bull Counter:${counterDensityPct}%)`;
-            blendedPts = -Math.max(22, Math.round(waveBearPct - 35));
-        } else if (isBullTrendRetesting) {
-            marketPhase = 'BULL_TREND_RETESTING_WEAK_DIP';
-            blockShortReason = `RETEST ONLY (Bull Wave:${waveBullPct}% vs Weak Bear Counter:${counterDensityPct}%)`;
-            blendedPts = Math.max(22, Math.round(waveBullPct - 35));
-        } else if (domWaveSide === 'BULL' && recBullPct >= 56) {
-            marketPhase = 'BULL_DENSITY_EXPANSION';
-            if (blendedPts < 34 && sellingIsWeak) blendedPts = 36;
-        } else if (domWaveSide === 'BEAR' && recBearPct >= 56) {
-            marketPhase = 'BEAR_DENSITY_EXPANSION';
-            if (blendedPts > -34 && buyingIsWeak) blendedPts = -36;
-        } else {
-            marketPhase = domWaveSide === 'BULL' ? 'BULL_DENSITY_PAUSE' : (domWaveSide === 'BEAR' ? 'BEAR_DENSITY_PAUSE' : 'SIDEWAYS_EQUAL_DENSITY_ACCUMULATION');
+        // Beat 3: Persistent Trend Lock (Updates ONLY on fresh server dataVersion — holds entire wave!)
+        if (!window._trendLock || window._trendLock.sym !== symbol || window._trendLock.tf !== tf) {
+            window._trendLock = { sym: symbol, tf: tf, ver: -1, dir: 'NONE', originPx: null, entryPx: null, tag: '', barsHeld: 0, lastStart: 0 };
         }
+        const TL = window._trendLock;
+        if (TL.ver !== dataVersion) {
+            TL.ver = dataVersion;
+            if (TL.dir !== 'NONE' && lastC.start !== TL.lastStart) {
+                TL.lastStart = lastC.start;
+                TL.barsHeld++;
+            }
 
-        // ANTI-TICK-FLICKER PERSISTENT LATCH (Updates ONLY when fresh server data arrives, NEVER on mousemove!)
-        if (!window._ofLatch || window._ofLatch.sym !== symbol || window._ofLatch.tf !== tf) {
-            window._ofLatch = {
-                sym: symbol, tf: tf, ver: -1,
-                pts: blendedPts, side: 'SIDEWAYS',
-                pendingSide: null, pendingCount: 0,
-                phase: marketPhase
-            };
-        }
-        if (window._ofLatch.ver !== dataVersion) {
-            const L = window._ofLatch;
-            L.ver = dataVersion;
-            const targetSide = blendedPts >= 32 ? 'BULL' : (blendedPts <= -32 ? 'BEAR' : 'SIDEWAYS');
-            const instantBreakaway = realBullReversal || realBearReversal || counterDensityPct >= 100 || Math.abs(blendedPts - L.pts) >= 28;
-
-            if (targetSide === L.side || instantBreakaway || L.side === 'SIDEWAYS') {
-                L.side = targetSide;
-                L.pendingSide = null;
-                L.pendingCount = 0;
-                L.pts = Math.round(L.pts * 0.25 + blendedPts * 0.75);
-                L.phase = marketPhase;
+            if (TL.dir === 'BULL') {
+                const originBroken = (prevClosedC.close < TL.originPx - domStep * 0.35) || (lastC.close < TL.originPx - domStep * 1.6);
+                if (bearIgnition) {
+                    TL.dir = 'BEAR'; TL.originPx = bearOriginPx; TL.entryPx = lastC.close; TL.tag = bearOriginTag; TL.barsHeld = 0; TL.lastStart = lastC.start;
+                } else if (originBroken) {
+                    TL.dir = 'NONE'; TL.originPx = null; TL.entryPx = null; TL.tag = ''; TL.barsHeld = 0;
+                } else if (bestConfBid && bestConfBid.price > TL.originPx && lastC.close > bestConfBid.price + domStep * 1.2) {
+                    TL.originPx = bestConfBid.price;
+                    TL.tag = `TRAIL-BID@${bestConfBid.price.toFixed(dec)}`;
+                }
+            } else if (TL.dir === 'BEAR') {
+                const originBroken = (prevClosedC.close > TL.originPx + domStep * 0.35) || (lastC.close > TL.originPx + domStep * 1.6);
+                if (bullIgnition) {
+                    TL.dir = 'BULL'; TL.originPx = bullOriginPx; TL.entryPx = lastC.close; TL.tag = bullOriginTag; TL.barsHeld = 0; TL.lastStart = lastC.start;
+                } else if (originBroken) {
+                    TL.dir = 'NONE'; TL.originPx = null; TL.entryPx = null; TL.tag = ''; TL.barsHeld = 0;
+                } else if (bestConfAsk && bestConfAsk.price < TL.originPx && lastC.close < bestConfAsk.price - domStep * 1.2) {
+                    TL.originPx = bestConfAsk.price;
+                    TL.tag = `TRAIL-ASK@${bestConfAsk.price.toFixed(dec)}`;
+                }
             } else {
-                // Require 2 consecutive fresh server polls before flipping an established trend
-                if (L.pendingSide === targetSide) L.pendingCount++;
-                else { L.pendingSide = targetSide; L.pendingCount = 1; }
-                if (L.pendingCount >= 2) {
-                    L.side = targetSide;
-                    L.pendingSide = null;
-                    L.pendingCount = 0;
-                    L.pts = blendedPts;
-                    L.phase = marketPhase;
-                } else {
-                    L.pts = Math.round(L.pts * 0.65 + blendedPts * 0.35);
+                if (bullIgnition && !bearIgnition) {
+                    TL.dir = 'BULL'; TL.originPx = bullOriginPx; TL.entryPx = lastC.close; TL.tag = bullOriginTag; TL.barsHeld = 0; TL.lastStart = lastC.start;
+                } else if (bearIgnition && !bullIgnition) {
+                    TL.dir = 'BEAR'; TL.originPx = bearOriginPx; TL.entryPx = lastC.close; TL.tag = bearOriginTag; TL.barsHeld = 0; TL.lastStart = lastC.start;
                 }
             }
         }
 
-        let scalpPts = Math.max(-99, Math.min(99, window._ofLatch.pts));
-        const latchedSide = window._ofLatch.side;
-        const latchedPhase = window._ofLatch.phase;
-
-        // Clean HTF Tag (NEVER prints ugly [NEU]!)
         let htfTag = '';
-        if (latchedSide === 'BULL') {
-            if (htfBias === 'BULL') { htfTag = ' [HTF✓]'; scalpPts = Math.min(99, scalpPts + 6); }
-            else if (htfBias === 'BEAR') { htfTag = ' [CT]'; }
-        } else if (latchedSide === 'BEAR') {
-            if (htfBias === 'BEAR') { htfTag = ' [HTF✓]'; scalpPts = Math.max(-99, scalpPts - 6); }
-            else if (htfBias === 'BULL') { htfTag = ' [CT]'; }
-        }
+        if (TL.dir === 'BULL') htfTag = htfBias === 'BULL' ? ' [WT]' : (htfBias === 'BEAR' ? ' [CT]' : '');
+        else if (TL.dir === 'BEAR') htfTag = htfBias === 'BEAR' ? ' [WT]' : (htfBias === 'BULL' ? ' [CT]' : '');
 
-        const scalpScoreVal = Math.abs(scalpPts);
-        let scalpFinalTxt = `⚖️ SIDEWAYS ACCUM (B:${waveBullPct}% vs S:${waveBearPct}%)`;
+        let rawState = 'WAIT';
+        let scalpFinalTxt = `⏳ WAIT — NO TREND IGNITION YET`;
         let scalpFinalCol = '#ffca28';
-        let scalpDir = 'NEU';
+        let battleWinner = `⏳ [${tf.toUpperCase()}] NO 3-BEAT TREND IGNITION — WAIT FOR TRAP + SHIFT`;
+        let bwCol = '#ffca28';
 
-        if (isDensityAccumulation || latchedSide === 'SIDEWAYS') {
-            if (isBearTrendRetesting) {
-                scalpFinalTxt = `🟠 BEAR RETESTING (Counter:${counterDensityPct}% Weak — NO LONG)`;
-                scalpFinalCol = '#ff9100';
-                scalpDir = 'BEAR';
-            } else if (isBullTrendRetesting) {
-                scalpFinalTxt = `🟡 BULL RETESTING (Counter:${counterDensityPct}% Weak — NO SHORT)`;
-                scalpFinalCol = '#00e5ff';
-                scalpDir = 'BULL';
-            } else {
-                scalpFinalTxt = `⚖️ SIDEWAYS ACCUM (B:${waveBullPct}% vs S:${waveBearPct}%)`;
-                scalpFinalCol = '#ffca28';
-                scalpDir = 'NEU';
-            }
-        } else if (latchedSide === 'BULL') {
-            scalpDir = 'BULL';
-            scalpFinalCol = '#00e676';
-            if (latchedPhase === 'REAL_REVERSAL_BULL_BREAKOUT') {
-                scalpFinalTxt = `🔄 REVERSAL LONG${htfTag} (Counter:${counterDensityPct}% | +${scalpScoreVal})`;
-            } else {
-                scalpFinalTxt = `🟢 LONG DRIVE${htfTag} (Bull:${waveBullPct}% | +${scalpScoreVal})`;
-            }
-        } else if (latchedSide === 'BEAR') {
-            scalpDir = 'BEAR';
-            scalpFinalCol = '#ff1744';
-            if (latchedPhase === 'REAL_REVERSAL_BEAR_BREAKDOWN') {
-                scalpFinalTxt = `🔄 REVERSAL SHORT${htfTag} (Counter:${counterDensityPct}% | -${scalpScoreVal})`;
-            } else {
-                scalpFinalTxt = `🔴 SHORT DRIVE${htfTag} (Bear:${waveBearPct}% | -${scalpScoreVal})`;
-            }
-        }
-
-        // Intraday / Macro Score (Synced with Wave Density + HTF Flow)
-        let intraPts = macroInfo ? macroInfo.netMacro : 0;
-        intraPts += Math.round((waveBullPct - 50) * 0.90);
-        if (sPocUp > sPocDn) intraPts += 10;
-        else if (sPocDn > sPocUp) intraPts -= 10;
-        intraPts += Math.round((htfFlow.score || 0) * 0.50);
-        intraPts += Math.round(oiPts * 0.35);
-        intraPts = Math.max(-99, Math.min(99, intraPts));
-
-        const intraScoreVal = Math.abs(intraPts);
-        let intraFinalTxt = `⚖️ RANGE (${htfLbl})`;
-        let intraFinalCol = '#ffca28';
-        if (intraPts >= 34 && !isDensityAccumulation) {
-            intraFinalTxt = `🟢 BULL (+${intraScoreVal} | ${htfLbl})`;
-            intraFinalCol = '#00e676';
-        } else if (intraPts >= 16) {
-            intraFinalTxt = `🔵 BULL BIAS (+${intraScoreVal} | ${htfLbl})`;
-            intraFinalCol = '#00e5ff';
-        } else if (intraPts <= -34 && !isDensityAccumulation) {
-            intraFinalTxt = `🔴 BEAR (-${intraScoreVal} | ${htfLbl})`;
-            intraFinalCol = '#ff1744';
-        } else if (intraPts <= -16) {
-            intraFinalTxt = `🟠 BEAR BIAS (-${intraScoreVal} | ${htfLbl})`;
-            intraFinalCol = '#ff9100';
-        }
-
-        // Battle Winner Banner (Consistent with Density Engine)
-        let battleWinner = `⚖️ [${tf.toUpperCase()}] SIDEWAYS ACCUMULATION (Wave B:${waveBullPct}% vs S:${waveBearPct}%) — EQUAL DENSITY!`;
-        let bwCol = '#ffd700';
-        if (latchedPhase === 'REAL_REVERSAL_BULL_BREAKOUT') {
-            battleWinner = `🔄 [${tf.toUpperCase()}] REAL REVERSAL LONG: Counter Bull Density (${counterDensityPct}%) Broke Bear Wave!`;
-            bwCol = '#00e676';
-        } else if (latchedPhase === 'REAL_REVERSAL_BEAR_BREAKDOWN') {
-            battleWinner = `🔄 [${tf.toUpperCase()}] REAL REVERSAL SHORT: Counter Bear Density (${counterDensityPct}%) Broke Bull Wave!`;
-            bwCol = '#ff1744';
-        } else if (isBearTrendRetesting) {
-            battleWinner = `🟠 [${tf.toUpperCase()}] BEAR TREND RETESTING: Bear Wave ${waveBearPct}% Intact (Bull Counter Only ${counterDensityPct}%)!`;
-            bwCol = '#ff9100';
-        } else if (isBullTrendRetesting) {
-            battleWinner = `🟡 [${tf.toUpperCase()}] BULL TREND RETESTING: Bull Wave ${waveBullPct}% Intact (Bear Counter Only ${counterDensityPct}%)!`;
+        if (TL.dir === 'BULL') {
+            const isPullback = (lastC.close < curPoc || lastC.close < lastC.open);
+            rawState = isPullback ? 'BULL_TREND_PULLBACK' : 'BULL_TREND_IGNITION';
+            scalpFinalCol = isPullback ? '#00e5ff' : '#00e676';
+            scalpFinalTxt = isPullback
+                ? `📈 IN UPTREND (Pullback | Hold > ${TL.originPx.toFixed(dec)})${htfTag}`
+                : `🚀 TREND LONG${htfTag} (${TL.tag} | Inval:${TL.originPx.toFixed(dec)})`;
+            battleWinner = isPullback
+                ? `📈 UPTREND LOCKED: Pullback Holding Above Origin ${TL.originPx.toFixed(dec)} (NO SHORT!)`
+                : `🚀 UPTREND IGNITED (${TL.tag}) | Hold Above ${TL.originPx.toFixed(dec)}`;
+            bwCol = scalpFinalCol;
+        } else if (TL.dir === 'BEAR') {
+            const isPullback = (lastC.close > curPoc || lastC.close > lastC.open);
+            rawState = isPullback ? 'BEAR_TREND_PULLBACK' : 'BEAR_TREND_IGNITION';
+            scalpFinalCol = isPullback ? '#ff9100' : '#ff1744';
+            scalpFinalTxt = isPullback
+                ? `📉 IN DOWNTREND (Pullback | Hold < ${TL.originPx.toFixed(dec)})${htfTag}`
+                : `💥 TREND SHORT${htfTag} (${TL.tag} | Inval:${TL.originPx.toFixed(dec)})`;
+            battleWinner = isPullback
+                ? `📉 DOWNTREND LOCKED: Pullback Holding Below Origin ${TL.originPx.toFixed(dec)} (NO LONG!)`
+                : `💥 DOWNTREND IGNITED (${TL.tag}) | Hold Below ${TL.originPx.toFixed(dec)}`;
+            bwCol = scalpFinalCol;
+        } else if (bestConfBid && bestConfAsk) {
+            rawState = 'TRAPPED_RANGE';
+            scalpFinalTxt = `⚖️ TRAPPED RANGE: ✅BID@${bestConfBid.price.toFixed(dec)} vs ✅ASK@${bestConfAsk.price.toFixed(dec)}`;
+            scalpFinalCol = '#ffca28';
+            battleWinner = `⚖️ TWO-WAY WALL BOX — WAIT BREAKOUT OF RANGE!`;
+            bwCol = '#ffca28';
+        } else if (fakeBullSpike) {
+            rawState = 'FAKE_BULL_SPIKE';
+            scalpFinalTxt = `🚫 FAKE BULL SPIKE (${bestConfAsk ? 'Ask-Cap Overhead' : 'Short-Cover/LowFuel'} — NO LONG)`;
+            scalpFinalCol = '#ffab00';
+            battleWinner = `🚫 FAKE MOVE FILTERED: Up-Move Without Origin Trap / Fresh OI!`;
+            bwCol = '#ffab00';
+        } else if (fakeBearDump) {
+            rawState = 'FAKE_BEAR_DUMP';
+            scalpFinalTxt = `🚫 FAKE BEAR DUMP (${bestConfBid ? 'Bid-Held Below' : 'Long-Unwind/LowFuel'} — NO SHORT)`;
+            scalpFinalCol = '#ffab00';
+            battleWinner = `🚫 FAKE MOVE FILTERED: Down-Move Without Origin Trap / Fresh OI!`;
+            bwCol = '#ffab00';
+        } else if (bestAbsBid && !bestAbsAsk) {
+            rawState = 'BID_ABSORBING';
+            scalpFinalTxt = `⏳ BID ABSORBING @ ${bestAbsBid.price.toFixed(dec)} (${bestAbsBid.x}x) — WAIT IGNITION`;
+            scalpFinalCol = '#00e5ff';
+            battleWinner = `⏳ HEAVY BID ABSORBING @ ${bestAbsBid.price.toFixed(dec)} — WAIT SHIFT + MOMENTUM!`;
             bwCol = '#00e5ff';
-        } else if (latchedSide === 'BULL') {
-            battleWinner = `🟢 [${tf.toUpperCase()}] BULL DENSITY CONTROL (Wave:${waveBullPct}% | Live:${recBullPct}% | Counter:${counterDensityPct}%)`;
-            bwCol = '#00e676';
-        } else if (latchedSide === 'BEAR') {
-            battleWinner = `🔴 [${tf.toUpperCase()}] BEAR DENSITY CONTROL (Wave:${waveBearPct}% | Live:${recBearPct}% | Counter:${counterDensityPct}%)`;
-            bwCol = '#ff1744';
+        } else if (bestAbsAsk && !bestAbsBid) {
+            rawState = 'ASK_ABSORBING';
+            scalpFinalTxt = `⏳ ASK ABSORBING @ ${bestAbsAsk.price.toFixed(dec)} (${bestAbsAsk.x}x) — WAIT IGNITION`;
+            scalpFinalCol = '#ff9100';
+            battleWinner = `⏳ HEAVY ASK ABSORBING @ ${bestAbsAsk.price.toFixed(dec)} — WAIT SHIFT + MOMENTUM!`;
+            bwCol = '#ff9100';
         }
 
-        // FRONT VERDICT BAR — INDEPENDENT COLORS FOR SCALP & MACRO (NEVER SHOWS MACRO BULL IN RED!)
+        const intraFinalCol = htfBias === 'BULL' ? '#00e676' : (htfBias === 'BEAR' ? '#ff5252' : '#90a4ae');
+        const intraFinalTxt = `${htfLbl} | ${oiTxt}`;
+
         const vBox = document.getElementById('masterVerdictBox');
         const vTitle = document.getElementById('masterVerdictTitle');
         const vReasons = document.getElementById('masterVerdictReasons');
@@ -5321,54 +4738,40 @@ function drawAll() {
             vTitle.style.overflow = 'hidden';
             vTitle.style.textOverflow = 'ellipsis';
             vBox.style.borderColor = scalpFinalCol;
-            vBox.style.background = scalpDir === 'BULL' ? 'rgba(0, 200, 83, 0.14)' : (scalpDir === 'BEAR' ? 'rgba(255, 23, 68, 0.14)' : 'rgba(20, 25, 38, 0.92)');
-            vTitle.innerHTML = `<span style="color:${scalpFinalCol};font-weight:bold;">⚡ SCALP [${tf.toUpperCase()}]: ${scalpFinalTxt}</span><span style="color:#546e7a;margin:0 8px;">|</span><span style="color:${intraFinalCol};font-weight:bold;">🌊 MACRO: ${intraFinalTxt}</span>`;
+            vBox.style.background = TL.dir === 'BULL' ? 'rgba(0, 200, 83, 0.14)' : (TL.dir === 'BEAR' ? 'rgba(255, 23, 68, 0.14)' : 'rgba(20, 25, 38, 0.92)');
+            vTitle.innerHTML = `<span style="color:${scalpFinalCol};font-weight:bold;">⚡ [${tf.toUpperCase()}]: ${scalpFinalTxt}</span><span style="color:#546e7a;margin:0 8px;">|</span><span style="color:${intraFinalCol};font-weight:bold;">${intraFinalTxt}</span>`;
             if (vReasons) {
                 vReasons.style.display = 'none';
                 vReasons.innerText = '';
             }
         }
 
-        const execVsAbsState = sellingIsWeak ? 'BULL' : (buyingIsWeak ? 'BEAR' : 'NEU');
-        const densState = domWaveSide === 'BULL' ? 'BULL' : (domWaveSide === 'BEAR' ? 'BEAR' : 'NEU');
-
+        const fmtWall = w => w ? `${w.price.toFixed(dec)} (Vol:${fmt(w.vol)} | ${w.x}x | ${w.pct}%)` : 'None';
         const scalpMeterList = [
-            { name: `1. [Density Memory] 16c Dominant Wave Density`, state: densState, val: `Wave Bull:${waveBullPct}% vs Bear:${waveBearPct}% (Dom:${domWaveSide})` },
-            { name: `2. [Retest vs Reversal] Counter-Orderflow Measure`, state: realBullReversal ? 'BULL' : (realBearReversal ? 'BEAR' : densState), val: `Counter:${counterDensityPct}% (>=85% Reversal | <75% Retest) -> ${marketPhase}` },
-            { name: `3. [Live 3c Density] Current Active Flow vs Walls`, state: recBullPct >= 58 ? 'BULL' : (recBearPct >= 58 ? 'BEAR' : 'NEU'), val: `Live Bull:${recBullPct}% vs Bear:${recBearPct}% | Imb:${Math.round(powerImbalanceRatio * 100)}%` },
-            { name: `4. [HTF Sync] Higher Timeframe Orderflow`, state: htfBias === 'BULL' ? 'BULL' : (htfBias === 'BEAR' ? 'BEAR' : 'NEU'), val: `${htfLbl} (Score:${htfFlow.score || 0})` },
-            { name: `5. [x${wWall.toFixed(1)}] Vol-Weighted Intact Absorption (${dynWallPts >= 0 ? '+' : ''}${dynWallPts}pt)`, state: dynWallPts > 0 ? 'BULL' : (dynWallPts < 0 ? 'BEAR' : 'NEU'), val: `BidHeld:${rBidAbs}(Wt:${totBullAbsPower.toFixed(1)}x) vs AskCap:${rAskAbs}(Wt:${totBearAbsPower.toFixed(1)}x)` },
-            { name: `6. [Memory] Broken/Liquidated Wall vs Reclaim (${brkWallPts >= 0 ? '+' : ''}${brkWallPts}pt)`, state: brkWallState, val: brkWallLbl },
-            { name: `7. [x${wPull10s.toFixed(1)}] >=10s Heavy Wall Pull/Abs (${dynPull10sPts >= 0 ? '+' : ''}${dynPull10sPts}pt)`, state: wall10sState, val: `10sPΔ:${aged10sPullDelta >= 0 ? '+' : ''}${fmt(aged10sPullDelta)} | 10sAbs:${fmt(totAged10sBidAbs)}B/${fmt(totAged10sAskAbs)}A` },
-            { name: `8. [x${wMsDom.toFixed(1)}] Millisecond DOM Timing (${dynLiveDomPts >= 0 ? '+' : ''}${dynLiveDomPts}pt)`, state: liveDomFlowState, val: `msΔ:${msLiveDomDelta >= 0 ? '+' : ''}${fmt(msLiveDomDelta)} [${msSrvLabel}] | Rest:${fmt(nearBidRest)}B/${fmt(nearAskRest)}A` },
-            { name: `9. [x${wDisp.toFixed(1)}] Displacement (⚡) & 3c Exec Imbalance (${dynTrigPts >= 0 ? '+' : ''}${dynTrigPts}pt)`, state: dispVsTrapState, val: `⚡Disp:${dispBullLevels}B/${dispBearLevels}S | 3cImb:${Math.round(execImbalanceRatio * 100)}%` },
-            { name: `10. 4-Candle POC Migration & Anchor (${dynAnchorPts >= 0 ? '+' : ''}${dynAnchorPts}pt)`, state: dynAnchorPts > 4 ? 'BULL' : (dynAnchorPts < -4 ? 'BEAR' : 'NEU'), val: `POC Up:${sPocUp}↑ Dn:${sPocDn}↓ | CurPOC:${curPoc.toFixed(dec)}` },
-            { name: `11. Live Open Interest Synergy (${oiPts >= 0 ? '+' : ''}${oiPts}pt)`, state: oiStateBadge, val: oiVerdictTxt },
-            { name: '12. SMT & Impulse Reference', state: smtState.bias === 1 ? 'BULL' : (smtState.bias === -1 ? 'BEAR' : 'NEU'), val: `${smtState.text} | BrkPOC:${impBreakerPx ? impBreakerPx.toFixed(dec) : '--'}` }
+            { name: '1. [Beat 3] Active Trend Lock & Origin SL', state: TL.dir === 'BULL' ? 'BULL' : (TL.dir === 'BEAR' ? 'BEAR' : 'NEU'), val: TL.dir !== 'NONE' ? `${TL.dir} (${TL.tag} | Inval:${TL.originPx.toFixed(dec)} | ${TL.barsHeld}c)` : 'NO LOCK (WAIT)' },
+            { name: '2. [Beat 1] Persistent Swing SMT (30c Pivot)', state: smtState.bias === 1 ? 'BULL' : (smtState.bias === -1 ? 'BEAR' : 'NEU'), val: smtState.text },
+            { name: '3. [Beat 1] Confirmed BID-HELD (+ Shift)', state: bestConfBid ? 'BULL' : 'NEU', val: fmtWall(bestConfBid) },
+            { name: '4. [Beat 1] Confirmed ASK-CAP (+ Shift)', state: bestConfAsk ? 'BEAR' : 'NEU', val: fmtWall(bestConfAsk) },
+            { name: '5. [Beat 2] Fake Move Filter (Fuel Check)', state: (fakeBullSpike || fakeBearDump) ? 'NEU' : (bullIgnition ? 'BULL' : (bearIgnition ? 'BEAR' : 'NEU')), val: fakeBullSpike ? '🚫FAKE BULL SPIKE' : (fakeBearDump ? '🚫FAKE BEAR DUMP' : 'CLEAR') },
+            { name: '6. [Beat 2] Displacement (2c) & Verified 10sPΔ', state: (dispBullLevels > dispBearLevels || aged10sPullDelta < -effCellBench * 0.20) ? 'BULL' : ((dispBearLevels > dispBullLevels || aged10sPullDelta > effCellBench * 0.20) ? 'BEAR' : 'NEU'), val: `⚡Disp:${dispBullLevels}B/${dispBearLevels}S | 10sPΔ:${aged10sPullDelta >= 0 ? '+' : ''}${fmt(aged10sPullDelta)}` },
+            { name: '7. 💔 Broken / Liquidated Walls', state: bestBrkAsk && !bestBrkBid ? 'BULL' : (bestBrkBid && !bestBrkAsk ? 'BEAR' : 'NEU'), val: `BrkBid:${bestBrkBid ? bestBrkBid.price.toFixed(dec) : '--'} | BrkAsk:${bestBrkAsk ? bestBrkAsk.price.toFixed(dec) : '--'}` },
+            { name: '8. Open Interest Fuel (Raw)', state: oiBuilding ? (TL.dir === 'BEAR' ? 'BEAR' : 'BULL') : 'NEU', val: oiTxt }
         ];
 
-        const sessionPocsList = candles.slice(-15).map(x => x.poc).filter(x => x != null);
-        const avgSessPoc = sessionPocsList.length > 0 ? sessionPocsList.reduce((a, b) => a + b, 0) / sessionPocsList.length : lastC.close;
-        const ubHiCnt = unfinishedLevels.filter(u => u.type === 'UB-HIGH' && u.price > lastC.close).length;
-        const ubLoCnt = unfinishedLevels.filter(u => u.type === 'UB-LOW' && u.price < lastC.close).length;
-
         const intraMeterList = [
-            { name: '1. Higher Timeframe Orderflow Context', state: htfBias === 'BULL' ? 'BULL' : (htfBias === 'BEAR' ? 'BEAR' : 'NEU'), val: `${htfLbl} (Score:${htfFlow.score || 0})` },
-            { name: '2. 16-Candle Wave Orderflow Density', state: densState, val: `Bull:${waveBullPct}% vs Bear:${waveBearPct}% | Counter:${counterDensityPct}%` },
+            { name: '1. HTF Context (Non-Blocking [WT/CT])', state: htfBias === 'BULL' ? 'BULL' : (htfBias === 'BEAR' ? 'BEAR' : 'NEU'), val: `${htfLbl} (Score:${htfFlow.score || 0})` },
+            { name: '2. 4-Candle POC Migration', state: sPocUp > sPocDn ? 'BULL' : (sPocDn > sPocUp ? 'BEAR' : 'NEU'), val: `Up:${sPocUp}↑ vs Dn:${sPocDn}↓ | CurPOC:${curPoc.toFixed(dec)}` },
             { name: '3. Session Cumulative Delta (CVD)', state: (macroInfo && macroInfo.totalCvd > 0) ? 'BULL' : ((macroInfo && macroInfo.totalCvd < 0) ? 'BEAR' : 'NEU'), val: `CVD:${macroInfo ? fmt(macroInfo.totalCvd) : 0}` },
-            { name: '4. Multi-Swing Cluster Absorption (Unbroken)', state: (macroInfo && macroInfo.macroBidAbsorbs > macroInfo.macroAskAbsorbs) ? 'BULL' : ((macroInfo && macroInfo.macroAskAbsorbs > macroInfo.macroBidAbsorbs) ? 'BEAR' : 'NEU'), val: `BidAbs:${macroInfo ? macroInfo.macroBidAbsorbs : 0} vs AskAbs:${macroInfo ? macroInfo.macroAskAbsorbs : 0}` },
-            { name: '5. Broken/Liquidated Whale Wall Balance', state: brkWallState, val: `BrkBid:${brkBidCnt}(Wt:${brokenBidLiqWeight.toFixed(1)}) BrkAsk:${brkAskCnt}(Wt:${brokenAskLiqWeight.toFixed(1)})` },
-            { name: '6. Session >=10s Wall Pulling Campaign (10sPΔ)', state: (macroInfo && macroInfo.macroPullDelta < 0) ? 'BULL' : ((macroInfo && macroInfo.macroPullDelta > 0) ? 'BEAR' : 'NEU'), val: `Sess10sPΔ:${macroInfo ? fmt(macroInfo.macroPullDelta) : 0}` },
-            { name: '7. Price vs Session Equilibrium POC', state: (lastC.close > avgSessPoc + domStep) ? 'BULL' : ((lastC.close < avgSessPoc - domStep) ? 'BEAR' : 'NEU'), val: `AvgPOC:${avgSessPoc.toFixed(dec)}` },
-            { name: '8. Unfinished Business & nPOC Gravity', state: ubHiCnt > ubLoCnt ? 'BULL' : (ubLoCnt > ubHiCnt ? 'BEAR' : 'NEU'), val: `UB-HI:${ubHiCnt} UB-LO:${ubLoCnt} nPOCs:${nakedPocs.length}` },
-            { name: '9. Orderbook Macro Depth + Live OI', state: (nearBidRest >= minBookFloor && nearBidRest > nearAskRest * 1.30) ? 'BULL' : ((nearAskRest >= minBookFloor && nearAskRest > nearBidRest * 1.30) ? 'BEAR' : oiStateBadge), val: `B:${fmt(nearBidRest)} A:${fmt(nearAskRest)} | ${oiVerdictTxt}` },
-            { name: '10. SMT Divergence Alignment', state: smtState.bias === 1 ? 'BULL' : (smtState.bias === -1 ? 'BEAR' : 'NEU'), val: smtState.text }
+            { name: '4. Nearest Upper Magnet (TP)', state: 'NEU', val: magAbove ? magAbove.lbl : 'None' },
+            { name: '5. Nearest Lower Magnet (TP)', state: 'NEU', val: magBelow ? magBelow.lbl : 'None' },
+            { name: '6. Day High / Low Reference', state: 'NEU', val: `CDH:${dayLevels.cdh ? dayLevels.cdh.toFixed(dec) : '--'} | CDL:${dayLevels.cdl ? dayLevels.cdl.toFixed(dec) : '--'} | PDH:${dayLevels.pdh ? dayLevels.pdh.toFixed(dec) : '--'} | PDL:${dayLevels.pdl ? dayLevels.pdl.toFixed(dec) : '--'}` },
+            { name: '7. Live Absorbing Alert (Wait Shift)', state: 'NEU', val: `Bid:${bestAbsBid ? bestAbsBid.price.toFixed(dec) : '--'} | Ask:${bestAbsAsk ? bestAbsAsk.price.toFixed(dec) : '--'}` },
+            { name: '8. Resting Book Depth (8-Step)', state: 'NEU', val: `Bids:${fmt(nearBidRest)} vs Asks:${fmt(nearAskRest)}` }
         ];
 
         const sBullCnt = scalpMeterList.filter(x => x.state === 'BULL').length;
         const sBearCnt = scalpMeterList.filter(x => x.state === 'BEAR').length;
         const sNeuCnt = scalpMeterList.filter(x => x.state === 'NEU').length;
-
         const iBullCnt = intraMeterList.filter(x => x.state === 'BULL').length;
         const iBearCnt = intraMeterList.filter(x => x.state === 'BEAR').length;
         const iNeuCnt = intraMeterList.filter(x => x.state === 'NEU').length;
@@ -5377,7 +4780,7 @@ function drawAll() {
             const renderRows = list => list.map(item => {
                 const badge = item.state === 'BULL'
                     ? '<span style="color:#00e676;font-weight:bold;">🟢 BULL</span>'
-                    : (item.state === 'BEAR' ? '<span style="color:#ff5252;font-weight:bold;">🔴 BEAR</span>' : '<span style="color:#ffca28;">⚪ NEU</span>');
+                    : (item.state === 'BEAR' ? '<span style="color:#ff5252;font-weight:bold;">🔴 BEAR</span>' : '<span style="color:#ffca28;">⚪ INFO</span>');
                 return `<div style="display:flex;justify-content:space-between;border-bottom:1px solid #1e2638;padding:4px 0;font-size:11px;">
                     <span>${item.name}</span>
                     <span><code style="color:#90a4ae;margin-right:6px;">${item.val}</code>${badge}</span>
@@ -5385,23 +4788,22 @@ function drawAll() {
             }).join('');
 
             document.getElementById('meterModalBody').innerHTML = `
-                <div class="rule-sec" style="grid-column: 1 / -1; border-color:#00e5ff; background:#0e1422;">
-                    <h4 style="color:#00e5ff;">🏛️ ORDERFLOW DENSITY MEMORY: RETEST vs REAL REVERSAL vs SIDEWAYS ACCUMULATION</h4>
+                <div class="rule-sec" style="grid-column: 1 / -1; border-color:${scalpFinalCol}; background:#0e1422;">
+                    <h4 style="color:${scalpFinalCol};">⚡ 3-BEAT TREND IGNITION & PERSISTENT SWING SMT MONITOR (ZERO HTF LAG)</h4>
                     <div style="display:flex; flex-wrap:wrap; gap:12px; font-size:11.5px; line-height:1.6;">
-                        <span><b>Market Phase:</b> <code style="color:#ffeb3b;">${marketPhase}</code></span>
-                        <span><b>16c Wave Density:</b> <code style="color:#00e5ff;">Bull:${waveBullPct}% vs Bear:${waveBearPct}% (Dom:${domWaveSide})</code></span>
-                        <span><b>Counter-Flow Measure:</b> <code style="color:${counterDensityPct >= 85 ? '#00e676' : '#ffab00'};">${counterDensityPct}% of Dominant Wave (>=85% Breaks Trend | &lt;75% Retest)</code></span>
-                        <span><b>HTF Sync:</b> <code style="color:${htfBias === 'BULL' ? '#00e676' : (htfBias === 'BEAR' ? '#ff5252' : '#ffca28')};">${htfLbl} (Score:${htfFlow.score || 0})</code></span>
-                        <span><b>Live OI:</b> <code style="color:#69f0ae;">${oiVerdictTxt}</code></span>
-                        <span><b>DOM Battle:</b> <span style="color:${bwCol};font-weight:bold;">${battleWinner}</span></span>
+                        <span><b>Trend Lock:</b> <code style="color:${scalpFinalCol};">${scalpFinalTxt}</code></span>
+                        <span><b>Swing SMT:</b> <code style="color:#00e5ff;">${smtState.text}</code></span>
+                        <span><b>HTF Tag:</b> <code style="color:${intraFinalCol};">${htfLbl}</code></span>
+                        <span><b>OI Fuel:</b> <code style="color:#69f0ae;">${oiTxt}</code></span>
+                        <span><b>Magnets:</b> <code style="color:#ffeb3b;">Up:${magAbove ? magAbove.lbl : '--'} | Dn:${magBelow ? magBelow.lbl : '--'}</code></span>
                     </div>
                 </div>
                 <div class="rule-sec" style="border-color:${scalpFinalCol};">
-                    <h4 style="color:${scalpFinalCol};">⚡ [${tf.toUpperCase()}] DENSITY SCALP METER: ${scalpFinalTxt} (🟢${sBullCnt} Bull | 🔴${sBearCnt} Bear | ⚪${sNeuCnt} Neu)</h4>
+                    <h4 style="color:${scalpFinalCol};">🎯 [${tf.toUpperCase()}] 3-BEAT IGNITION & STRICT WALLS</h4>
                     ${renderRows(scalpMeterList)}
                 </div>
                 <div class="rule-sec" style="border-color:${intraFinalCol};">
-                    <h4 style="color:${intraFinalCol};">🌊 [${tf.toUpperCase()}] MACRO & HTF METER: ${intraFinalTxt} (🟢${iBullCnt} Bull | 🔴${iBearCnt} Bear | ⚪${iNeuCnt} Neu)</h4>
+                    <h4 style="color:${intraFinalCol};">🌊 CONTEXT, HTF & LIQUIDITY MAGNETS</h4>
                     ${renderRows(intraMeterList)}
                 </div>
             `;
@@ -5411,128 +4813,67 @@ function drawAll() {
             symbol: symbol,
             timeframe: tf,
             live_price: lastC.close,
-            active_context_regime: marketPhase,
-            orderflow_density_engine: {
-                dominant_wave_side: domWaveSide,
-                wave_bull_density_pct: waveBullPct,
-                wave_bear_density_pct: waveBearPct,
-                live_3c_bull_density_pct: recBullPct,
-                live_3c_bear_density_pct: recBearPct,
-                counter_flow_vs_dominant_pct: counterDensityPct,
-                is_sideways_equal_density_accum: isDensityAccumulation,
-                is_real_bull_reversal: realBullReversal,
-                is_real_bear_reversal: realBearReversal,
-                is_bear_trend_retesting: isBearTrendRetesting,
-                is_bull_trend_retesting: isBullTrendRetesting,
-                latched_direction: latchedSide,
-                market_phase: marketPhase
+            engine_state: rawState,
+            engine_summary: scalpFinalTxt,
+            trend_lock: {
+                direction: TL.dir,
+                origin_invalidation_price: TL.originPx,
+                ignition_entry_price: TL.entryPx,
+                origin_reason: TL.tag,
+                bars_held: TL.barsHeld,
+                htf_tag: htfTag.trim()
             },
-            impulse_state_machine: {
-                market_phase: marketPhase,
-                htf_alignment_tag: htfTag.trim(),
-                dominant_impulse_dir: impDir,
-                candles_since_impulse: candlesSinceImp,
-                impulse_breaker_poc: impBreakerPx,
-                impulse_origin_invalidation: impOriginPx,
-                impulse_avg_volume: Math.round(impAvgVol),
-                current_candle_volume: Math.round(lastC.volume || 0),
-                long_blocked_trap_reason: blockLongReason,
-                short_blocked_trap_reason: blockShortReason
+            fake_move_filter: {
+                fake_bull_spike_detected: fakeBullSpike,
+                fake_bear_dump_detected: fakeBearDump
             },
-            htf_orderflow_sync: htfFlow,
-            imbalance_and_chop_check: {
-                independent_bull_power: indBullPower,
-                independent_bear_power: indBearPower,
-                imbalance_ratio_pct: Math.round(powerImbalanceRatio * 100),
-                is_selling_weak_for_long: sellingIsWeak,
-                is_buying_weak_for_short: buyingIsWeak,
-                is_two_way_sideways_fight: isTwoWayEqualFight || isDensityAccumulation,
-                rotational_efficiency_pct: Math.round(rotationalEff6 * 100),
-                candle_color_flips_in_6c: colorFlips
+            persistent_swing_smt: {
+                bias: smtState.bias,
+                text: smtState.text,
+                pivot_price: smtState.pivotPx || null,
+                invalidation_price: smtState.invalidPx || null,
+                target_price: smtState.targetPx || null
             },
-            key_liquidity_levels: {
-                current_day_high: cdh,
-                current_day_low: cdl,
-                prev_day_high: pdh,
-                prev_day_low: pdl,
-                major_30c_swing_high: prevMajorHigh,
-                major_30c_swing_low: prevMajorLow,
-                micro_6c_swing_high: prevSwingHigh,
-                micro_6c_swing_low: prevSwingLow,
-                last_broken_bid_wall: lastBrokenBidPx,
-                last_broken_ask_wall: lastBrokenAskPx
+            recent_10_candles: candles.slice(-10).map(x => ({
+                t: new Date(x.start).toTimeString().slice(0, 5),
+                o: x.open, h: x.high, l: x.low, c: x.close,
+                vol: Math.round(x.volume || 0),
+                rvol: Number(((x.volume || 0) / avgFlowVol).toFixed(2)),
+                delta: Math.round(x.delta || 0),
+                poc: x.poc
+            })),
+            strict_absorption_walls: {
+                confirmed_bid_held: confirmedBidWalls.slice(-3),
+                confirmed_ask_cap: confirmedAskWalls.slice(-3),
+                reclaimed_stop_hunt_bid: reclaimedBidWalls.slice(-2),
+                reclaimed_stop_hunt_ask: reclaimedAskWalls.slice(-2),
+                absorbing_wait_shift_bid: absorbingBidWalls.slice(-2),
+                absorbing_wait_shift_ask: absorbingAskWalls.slice(-2),
+                broken_liquidated_bid: brokenBidWalls.slice(-3),
+                broken_liquidated_ask: brokenAskWalls.slice(-3)
             },
-            absorption_and_broken_wall_memory: {
-                intact_bid_held_count: rBidAbs,
-                intact_bid_volume_weight: Number(totBullAbsPower.toFixed(2)),
-                intact_ask_cap_count: rAskAbs,
-                intact_ask_volume_weight: Number(totBearAbsPower.toFixed(2)),
-                broken_bid_walls_count: brkBidCnt,
-                broken_ask_walls_count: brkAskCnt,
-                whale_stop_hunt_bull_reclaim: whaleStopHuntBullInit,
-                whale_stop_hunt_bear_reject: whaleStopHuntBearInit,
-                broken_wall_verdict: brkWallLbl
-            },
-            dynamic_weights_applied: {
-                regime: marketPhase,
-                wall_pts: dynWallPts,
-                broken_wall_memory_pts: brkWallPts,
-                pull_10s_pts: dynPull10sPts,
-                sweep_breakout_pts: dynTrigPts,
-                live_ms_dom_pts: dynLiveDomPts,
-                anchor_poc_pts: dynAnchorPts,
-                live_oi_pts: oiPts,
-                total_net_score: scalpPts
-            },
-            open_interest_telemetry: {
-                active: oiActive,
-                open_interest: oiActive ? Math.round(oiState.oi) : null,
-                oi_delta: oiActive ? Math.round(oiDeltaVal * 100) / 100 : null,
-                consistency: oiActive ? oiState.consistency : 'STANDBY',
-                oi_verdict: oiVerdictTxt
-            },
-            current_candle: {
-                open: lastC.open,
-                high: lastC.high,
-                low: lastC.low,
-                close: lastC.close,
-                delta: Math.round(lastC.delta || 0),
-                volume: Math.round(lastC.volume || 0),
-                rvol: Number(curRvol.toFixed(2)),
-                poc: curPoc,
-                vah: lastC.vah,
-                val: lastC.val
-            },
-            dom_and_clusters: {
-                battle_verdict: battleWinner,
-                exec_buy_3c: Math.round(totExecBuy),
-                exec_sell_3c: Math.round(totExecSell),
-                aged_10s_pull_delta: Math.round(aged10sPullDelta),
-                ms_live_dom_delta: Math.round(msLiveDomDelta),
-                ms_impulse_label: msSrvLabel,
-                near_resting_bid_wall: Math.round(nearBidRest),
-                near_resting_ask_wall: Math.round(nearAskRest)
-            },
-            magnets: {
-                untouched_naked_pocs: nakedPocs.slice(-5).map(n => n.price),
-                unfinished_business: unfinishedLevels.slice(-5).map(u => `${u.type}@${u.price}`)
-            },
-            scalp_10factor_verdict: {
-                final_bias: scalpFinalTxt,
-                quant_score: scalpPts,
-                bull_factors: sBullCnt,
-                bear_factors: sBearCnt,
-                neutral_factors: sNeuCnt,
-                parameters: scalpMeterList
-            },
-            intraday_10factor_verdict: {
-                final_bias: intraFinalTxt,
-                quant_score: intraPts,
-                bull_factors: iBullCnt,
-                bear_factors: iBearCnt,
-                neutral_factors: iNeuCnt,
+            orderflow_facts: {
+                displacement_bull_2c: dispBullLevels,
+                displacement_bear_2c: dispBearLevels,
+                verified_10s_pull_delta: Math.round(aged10sPullDelta),
+                poc_steps_4c: `Up:${sPocUp} / Dn:${sPocDn}`,
                 session_cvd: macroInfo ? Math.round(macroInfo.totalCvd) : 0,
-                parameters: intraMeterList
+                resting_book_8step: { bids: Math.round(nearBidRest), asks: Math.round(nearAskRest) }
+            },
+            open_interest: {
+                active: oiActive,
+                oi: oiActive ? Math.round(oiState.oi) : null,
+                oi_delta: oiActive ? Math.round(oiDeltaVal * 100) / 100 : null,
+                consistency: oiMode,
+                label: oiTxt
+            },
+            htf_context: htfFlow,
+            reference_levels: {
+                cdh: dayLevels.cdh, cdl: dayLevels.cdl, pdh: dayLevels.pdh, pdl: dayLevels.pdl,
+                nearest_magnet_above: magAbove ? magAbove.lbl : null,
+                nearest_magnet_below: magBelow ? magBelow.lbl : null,
+                naked_pocs: nakedPocs.slice(-4).map(n => n.price),
+                unfinished_business: unfinishedLevels.slice(-4).map(u => `${u.type}@${u.price}`)
             }
         };
 
@@ -5576,10 +4917,10 @@ function drawAll() {
         ctx.textAlign = 'center';
         ctx.font = 'bold 8px monospace';
         ctx.fillStyle = '#cfd8dc';
-        ctx.fillText(`⚡${tf.toUpperCase()} IMBALANCE [🟢${sBullCnt} 🔴${sBearCnt} ⚪${sNeuCnt}]`, b1X + halfBoxW * 0.5, bY + 10);
-        ctx.font = 'bold 9.5px monospace';
+        ctx.fillText(`⚡${tf.toUpperCase()} 3-BEAT [🟢${sBullCnt} 🔴${sBearCnt} ⚪${sNeuCnt}]`, b1X + halfBoxW * 0.5, bY + 10);
+        ctx.font = 'bold 9px monospace';
         ctx.fillStyle = scalpFinalCol;
-        ctx.fillText(scalpFinalTxt, b1X + halfBoxW * 0.5, bY + 25);
+        ctx.fillText(scalpFinalTxt.slice(0, 32), b1X + halfBoxW * 0.5, bY + 25);
 
         ctx.fillStyle = '#0e131d';
         ctx.fillRect(b2X, bY, halfBoxW, bH);
@@ -5589,10 +4930,10 @@ function drawAll() {
 
         ctx.font = 'bold 8px monospace';
         ctx.fillStyle = '#cfd8dc';
-        ctx.fillText(`🌊${tf.toUpperCase()} MACRO [🟢${iBullCnt} 🔴${iBearCnt} ⚪${iNeuCnt}]`, b2X + halfBoxW * 0.5, bY + 10);
-        ctx.font = 'bold 9.5px monospace';
+        ctx.fillText(`🌊HTF & OI [🟢${iBullCnt} 🔴${iBearCnt} ⚪${iNeuCnt}]`, b2X + halfBoxW * 0.5, bY + 10);
+        ctx.font = 'bold 9px monospace';
         ctx.fillStyle = intraFinalCol;
-        ctx.fillText(intraFinalTxt, b2X + halfBoxW * 0.5, bY + 25);
+        ctx.fillText(intraFinalTxt.slice(0, 32), b2X + halfBoxW * 0.5, bY + 25);
 
         const pxScaleW = isMobile ? 64 : 78;
         const battleAreaW = domW - pxScaleW;
@@ -5603,8 +4944,8 @@ function drawAll() {
         ctx.fillStyle = '#90a4ae';
         ctx.font = 'bold 8px monospace';
         ctx.textAlign = 'center';
-        ctx.fillText('◀ BID [LIVE S | 🧊/💔WALL | 🎭10s]', domX + halfBattleW * 0.5, 82);
-        ctx.fillText('ASK [LIVE B | 🧊/💔WALL | 🎭10s] ▶', domSpineX + halfBattleW * 0.5, 82);
+        ctx.fillText('◀ BID [S | ✅/⏳/💔WALL | 🎭10s]', domX + halfBattleW * 0.5, 82);
+        ctx.fillText('ASK [B | ✅/⏳/💔WALL | 🎭10s] ▶', domSpineX + halfBattleW * 0.5, 82);
         ctx.fillStyle = '#ffeb3b';
         ctx.fillText('PRICE', domPxScaleX + pxScaleW * 0.5, 82);
 
@@ -5620,7 +4961,7 @@ function drawAll() {
                 p, bRest, aRest, st, rawD,
                 aged10sBp, aged10sAp, aged10sBidAbs, aged10sAskAbs,
                 msFlashBp, msFlashAp, totRawBp, totRawAp,
-                mag, bidHeldAlive, askCapAlive, brkBidAlive, brkAskAlive, reclaimBidAlive, reclaimAskAlive
+                mag, bidHeldAlive, askCapAlive, absBidAlive, absAskAlive, brkBidAlive, brkAskAlive, reclaimBidAlive, reclaimAskAlive
             } = row;
             const isCurrentRow = Math.abs(p - liveCenterP) < domStep * 0.4;
 
@@ -5646,8 +4987,8 @@ function drawAll() {
             ctx.textAlign = 'right';
             ctx.textBaseline = 'middle';
             ctx.font = 'bold 8px monospace';
-            ctx.fillStyle = reclaimBidAlive ? '#00e676' : (brkBidAlive ? '#ff4081' : '#ff8a80');
-            const winBidTag = reclaimBidAlive ? '🔥SWP-RCLM ' : (bidHeldAlive ? '🧊BID-HELD ' : (brkBidAlive ? '💔BRK-BID ' : ''));
+            ctx.fillStyle = reclaimBidAlive ? '#00e676' : (bidHeldAlive ? '#00e5ff' : (absBidAlive ? '#ffeb3b' : (brkBidAlive ? '#ff4081' : '#ff8a80')));
+            const winBidTag = reclaimBidAlive ? '🔥SWP-RCLM ' : (bidHeldAlive ? '✅BID-HELD ' : (absBidAlive ? '⏳ABS-BID ' : (brkBidAlive ? '💔BRK-BID ' : '')));
             ctx.fillText(`${winBidTag}S:${fmt(st.sell)} (Rest:${fmt(bRest)})`, domSpineX - 4, ry + 7);
 
             const validBidIce = (bidHeldAlive || reclaimBidAlive) ? rawD.iceBid : 0;
@@ -5674,8 +5015,8 @@ function drawAll() {
 
             ctx.textAlign = 'left';
             ctx.font = 'bold 8px monospace';
-            ctx.fillStyle = reclaimAskAlive ? '#ff5252' : (brkAskAlive ? '#00e5ff' : '#69f0ae');
-            const winAskTag = reclaimAskAlive ? ' 🔥SWP-REJ' : (askCapAlive ? ' 🧊ASK-CAP' : (brkAskAlive ? ' 💔BRK-ASK' : ''));
+            ctx.fillStyle = reclaimAskAlive ? '#ff5252' : (askCapAlive ? '#ff9100' : (absAskAlive ? '#ffeb3b' : (brkAskAlive ? '#00e5ff' : '#69f0ae')));
+            const winAskTag = reclaimAskAlive ? ' 🔥SWP-REJ' : (askCapAlive ? ' ✅ASK-CAP' : (absAskAlive ? ' ⏳ABS-ASK' : (brkAskAlive ? ' 💔BRK-ASK' : '')));
             ctx.fillText(`B:${fmt(st.buy)} (Rest:${fmt(aRest)})${winAskTag}`, domSpineX + 4, ry + 7);
 
             const validAskIce = (askCapAlive || reclaimAskAlive) ? rawD.iceAsk : 0;
@@ -5706,9 +5047,13 @@ function drawAll() {
             } else if (reclaimAskAlive) {
                 subLbl = '🔥SWP-REJ'; subCol = isCurrentRow ? '#b71c1c' : '#ff1744';
             } else if (bidHeldAlive) {
-                subLbl = '🧊BID HELD'; subCol = isCurrentRow ? '#004d40' : '#00e5ff';
+                subLbl = '✅BID HELD'; subCol = isCurrentRow ? '#004d40' : '#00e5ff';
             } else if (askCapAlive) {
-                subLbl = '🧊ASK CAP'; subCol = isCurrentRow ? '#b71c1c' : '#ff9100';
+                subLbl = '✅ASK CAP'; subCol = isCurrentRow ? '#b71c1c' : '#ff9100';
+            } else if (absBidAlive) {
+                subLbl = '⏳ABS-BID'; subCol = isCurrentRow ? '#000' : '#ffeb3b';
+            } else if (absAskAlive) {
+                subLbl = '⏳ABS-ASK'; subCol = isCurrentRow ? '#000' : '#ffeb3b';
             } else if (brkBidAlive) {
                 subLbl = '💔BRK-BID'; subCol = isCurrentRow ? '#880e4f' : '#ff4081';
             } else if (brkAskAlive) {
@@ -6248,84 +5593,74 @@ def api_ai_mentor():
     data = request.get_json(silent=True) or {}
     symbol = data.get("symbol", "BTCUSDT")
     timeframe = data.get("timeframe", "1m")
-    question = data.get("question", "")
+    question = (data.get("question") or "").strip()
     engine_data = data.get("engine_data", {})
 
     live_news = fetch_live_crypto_news(symbol)
-    news_block = "\n".join(live_news) if live_news else "No major breaking news."
+    news_block = "\n".join(live_news[:4]) if live_news else "No major breaking news."
 
-    scalp_obj = engine_data.get("scalp_10factor_verdict", {})
-    intra_obj = engine_data.get("intraday_10factor_verdict", {})
-    dyn_obj = engine_data.get("dynamic_weights_applied", {})
-    key_lvls = engine_data.get("key_liquidity_levels", {})
-    oi_obj = engine_data.get("open_interest_telemetry", {})
-    dens_obj = engine_data.get("orderflow_density_engine", {})
-    abs_mem = engine_data.get("absorption_and_broken_wall_memory", {})
-    htf_obj = engine_data.get("htf_orderflow_sync", {})
+    tl = engine_data.get("trend_lock", {})
+    smt = engine_data.get("persistent_swing_smt", {})
+    fake_f = engine_data.get("fake_move_filter", {})
+    walls = engine_data.get("strict_absorption_walls", {})
+    facts = engine_data.get("orderflow_facts", {})
+    htf = engine_data.get("htf_context", {})
+    oi = engine_data.get("open_interest", {})
+    refs = engine_data.get("reference_levels", {})
+    recent_10 = engine_data.get("recent_10_candles", [])
+    e_state = engine_data.get("engine_state", "WAIT")
+    e_sum = engine_data.get("engine_summary", "WAIT")
 
-    scalp_bias = scalp_obj.get("final_bias", "WAIT")
-    scalp_score = scalp_obj.get("quant_score", 0)
-    intra_bias = intra_obj.get("final_bias", "WAIT")
-    intra_score = intra_obj.get("quant_score", 0)
-    active_regime = engine_data.get("active_context_regime", "SIDEWAYS")
+    candle_lines = "\n".join(
+        f"  {c.get('t')} | O:{c.get('o')} H:{c.get('h')} L:{c.get('l')} C:{c.get('c')} | Vol:{c.get('vol')}({c.get('rvol')}x) | Δ:{c.get('delta')} | POC:{c.get('poc')}"
+        for c in recent_10
+    ) or "  No candle table."
 
-    params = scalp_obj.get("parameters", [])
-    bull_list = [f"{p.get('name')} -> {p.get('val')}" for p in params if p.get("state") == "BULL"]
-    bear_list = [f"{p.get('name')} -> {p.get('val')}" for p in params if p.get("state") == "BEAR"]
+    context_block = f"""
+BHASHA NIYAM: 100% saaf देसी HINGLISH (Roman Hindi) me jawab de.
 
-    # Trim duplicate verbose arrays so Gemini responds 3x faster with zero timeout
-    slim_telemetry = {
-        "live_price": engine_data.get("live_price"),
-        "density_engine": dens_obj,
-        "htf_sync": htf_obj,
-        "absorption_memory": abs_mem,
-        "dom_clusters": engine_data.get("dom_and_clusters"),
-        "current_candle": engine_data.get("current_candle"),
-        "magnets": engine_data.get("magnets"),
-        "ref_levels": key_lvls,
-        "oi": oi_obj,
-    }
+HONESTY & TREND-LOCK RULES (KABHI MAT TODNA):
+1. Zabardasti Buy ya Sell bilkul MAT bolna!
+2. Agar `trend_lock.direction` = NONE hai (ya `engine_state` = WAIT / TRAPPED_RANGE / BID_ABSORBING / ASK_ABSORBING / FAKE_BULL_SPIKE / FAKE_BEAR_DUMP hai), toh seedha bol: **"⏳ WAIT — ABHI 3-BEAT TREND IGNITION CONFIRM NAHI HUA HAI"**.
+3. Agar `fake_bull_spike_detected` ya `fake_bear_dump_detected` TRUE hai, toh trader ko saaf warn kar ki bina origin trap aur bina fresh OI ke ye fake spike / short-covering trap hai.
+4. Agar `trend_lock.direction` = BULL ya BEAR LOCKED hai, toh pullback par panic karke ulta signal MAT de — jab tak `origin_invalidation_price` intact hai, trend ko hold karne ya pullback re-entry ka plan de.
+5. HTF opposite hone par `[CT]` tight SL aur nearest Magnet TP bol, par LTF Trend Ignition ko cancel mat kar.
 
-    context_truth = f"""
-BHASHA NIYAM: 100% ठेठ देसी HINGLISH (Roman Hindi) me jawab de. Pure English sentences MAT likhna.
+LIVE 3-BEAT TREND ENGINE DATA ({symbol} | {timeframe} | Live Px: {engine_data.get('live_price')}):
+- Engine State: {e_state} -> {e_sum}
+- Active Trend Lock: {json.dumps(tl)}
+- Fake Move Filter: {json.dumps(fake_f)}
+- Persistent Swing SMT (30c Pivot): {json.dumps(smt)}
+- Confirmed Walls (+Shift): BidHeld={json.dumps(walls.get('confirmed_bid_held', []))} | AskCap={json.dumps(walls.get('confirmed_ask_cap', []))}
+- Stop-Hunt Reclaims: Bid={json.dumps(walls.get('reclaimed_stop_hunt_bid', []))} | Ask={json.dumps(walls.get('reclaimed_stop_hunt_ask', []))}
+- Live Absorbing (Wait Shift): Bid={json.dumps(walls.get('absorbing_wait_shift_bid', []))} | Ask={json.dumps(walls.get('absorbing_wait_shift_ask', []))}
+- Broken/Liquidated Walls: BrkBid={json.dumps(walls.get('broken_liquidated_bid', []))} | BrkAsk={json.dumps(walls.get('broken_liquidated_ask', []))}
+- Orderflow Facts: {json.dumps(facts)}
+- Open Interest: {json.dumps(oi)}
+- HTF Context (Info Only): {json.dumps(htf)}
+- Ref Levels & Magnets: {json.dumps(refs)}
 
-ORDERFLOW DENSITY ENGINE (GROUND TRUTH):
-- Market Phase: {dens_obj.get('market_phase', active_regime)} | Latched Direction: {dens_obj.get('latched_direction')}
-- 16-Candle Dominant Wave Density: Bull={dens_obj.get('wave_bull_density_pct')}% vs Bear={dens_obj.get('wave_bear_density_pct')}% (Dominant={dens_obj.get('dominant_wave_side')})
-- Live 3-Candle Density: Bull={dens_obj.get('live_3c_bull_density_pct')}% vs Bear={dens_obj.get('live_3c_bear_density_pct')}%
-- Counter-Flow Measure vs Prior Heavy Wave: {dens_obj.get('counter_flow_vs_dominant_pct')}% (>=85% = Real Reversal, <75% = Weak Retest)
-- Sideways Equal Density Accumulation: {dens_obj.get('is_sideways_equal_density_accum')}
-- Scalp Verdict: {scalp_bias} (Score: {scalp_score}) | Macro Verdict: {intra_bias} (Score: {intra_score})
-- HTF Sync: {htf_obj.get('label')} (Bias: {htf_obj.get('bias')})
-- BULLISH SIGNALS ({len(bull_list)}): {"; ".join(bull_list) if bull_list else "Koi nahi"}
-- BEARISH SIGNALS ({len(bear_list)}): {"; ".join(bear_list) if bear_list else "Koi nahi"}
-
-NIYAM:
-1. Counter-Flow Measure (<75%) par kabhi reversal mat bolna — saaf bolna ki pichli heavy wave zinda hai aur ye sirf RETEST hai.
-2. Sideways Equal Density Accumulation TRUE hone par koi trade force mat karna — breakout / imbalance ka wait bolna.
-3. Diplomatic mat banna — data ke hisab se ek-tarfa saaf faisla, Entry, SL aur TP levels batana."""
-
-    q_low = (question or "").strip().lower()
-    if "main long trade dekh raha hu" in q_low:
-        task_instr = f"Trader {symbol} ({timeframe}) me LONG dekh raha hai. 5 sharp Hinglish points me bata: (1) Long Verdict (Safe / Retest Trap / Sideways), (2) Bearish Wave Density aur khatre, (3) Bullish support aur Counter-Flow %, (4) OI & News impact, (5) Exact Entry, SL, TP ya wait level."
-    elif "main short trade dekh raha hu" in q_low:
-        task_instr = f"Trader {symbol} ({timeframe}) me SHORT dekh raha hai. 5 sharp Hinglish points me bata: (1) Short Verdict (Safe / Retest Trap / Sideways), (2) Bullish Wave Density aur khatre, (3) Bearish support aur Counter-Flow %, (4) OI & News impact, (5) Exact Entry, SL, TP ya wait level."
-    elif (not q_low) or ("abhi live sa engine data ke hisab se" in q_low):
-        task_instr = f"Asset: {symbol} ({timeframe}). 5 sharp Hinglish points me ek-tarfa faisla de: (1) Saaf Faisla (Scalp + Macro), (2) Orderflow Density & Counter-Flow % (Retest hai, Sideways Accumulation hai ya Real Reversal?), (3) Absorption / Broken Walls / 10sPΔ / msΔ X-ray, (4) OI & News, (5) Exact Trade Plan (Entry, SL, TP)."
-    else:
-        task_instr = f'Asset: {symbol} ({timeframe}). Trader ka sawal: "{question}". Seedha is sawal ka 100% Hinglish me orderflow density, counter-flow %, absorption, 10sPΔ, msΔ, OI aur exact price levels ke sath saaf jawab de.'
-
-    prompt = f"""Tu ek pakka Desi Institutional Crypto Orderflow Mentor hai.
-{context_truth}
+LAST 10 CANDLES RAW OHLC & FOOTPRINT TABLE (Oldest -> Live):
+{candle_lines}
 
 LIVE NEWS:
-{news_block}
+{news_block}"""
 
-SLIM TELEMETRY:
-{json.dumps(slim_telemetry, separators=(",", ":"))}
+    q_low = question.lower()
+    if "main long trade dekh raha hu" in q_low:
+        task = "Trader LONG dekh raha hai. 4 sharp, honest Hinglish points me audit kar: (1) Verdict: ✅ VALID LONG (Trend Locked) / ⏳ WAIT IGNITION / 🚫 FAKE SPIKE YA TRAP, (2) Beat 1 & Beat 2 check (Swing SMT, Confirmed BID-HELD, Fake Spike filter, OI fuel aur overhead ASK-CAP khatra), (3) 10-candle price action & Trend Lock status, (4) Exact Invalidation SL (Origin Wall ke niche) aur Magnet TP — ya WAIT ki condition."
+    elif "main short trade dekh raha hu" in q_low:
+        task = "Trader SHORT dekh raha hai. 4 sharp, honest Hinglish points me audit kar: (1) Verdict: ✅ VALID SHORT (Trend Locked) / ⏳ WAIT IGNITION / 🚫 FAKE DUMP YA TRAP, (2) Beat 1 & Beat 2 check (Swing SMT, Confirmed ASK-CAP, Fake Dump filter, OI fuel aur niche BID-HELD khatra), (3) 10-candle price action & Trend Lock status, (4) Exact Invalidation SL (Origin Wall ke upar) aur Magnet TP — ya WAIT ki condition."
+    elif (not q_low) or ("abhi live sa engine data ke hisab se" in q_low):
+        task = "4 sharp, honest Hinglish points me live market audit de: (1) Honest Verdict (Sirf Trend Lock active ho tabhi LONG/SHORT bol, warna seedha ⏳ WAIT ya 🚫 FAKE MOVE bol), (2) 3-Beat Breakdown: Origin Trap (Swing SMT / Walls), Ignition Fuel (Disp/10sPΔ/OI), aur 10-candle structure, (3) HTF [WT/CT] & Magnets, (4) Clear Execution Plan (Entry, Origin SL, Magnet TP) ya exact alert level."
+    else:
+        task = f'Trader ka sawal/observation: "{question}". Is sawal ka seedha, imandar jawab 100% Hinglish me 3-Beat Trend Lock, Swing SMT, Strict Walls, Fake Move Filter, OI aur 10-candle raw table ke base par de. Zabardasti trade mat bolna.'
+
+    prompt = f"""Tu ek brutal, honest Institutional Orderflow Risk Auditor hai jo trader ko fake moves se bachata hai aur sirf asli trend ignition pakadwata hai.
+{context_block}
 
 TASK:
-{task_instr}"""
+{task}"""
 
     try:
         g_headers = {"x-goog-api-key": gemini_key, "Content-Type": "application/json"}
@@ -6413,10 +5748,10 @@ TASK:
 
         if not reply_text:
             _gemini_models_cache["time"] = 0
-            return jsonify({"status": "error", "message": f"Gemini fail hua ({last_err}). Agar 429 hai toh 30 sec ruk kar try kar."}), 500
+            return jsonify({"status": "error", "message": f"Gemini fail hua ({last_err}). 30 sec ruk kar try kar."}), 500
 
-        news_header = "📰 === LIVE CRYPTO NEWS & SENTIMENT DESK ===\n" + "\n".join(f"• {h}" for h in live_news[:4])
-        final_output = f"{news_header}\n\n" + "="*55 + f"\n\n🧠 === GEMINI MENTOR AI ({used_model} | DENSITY ORDERFLOW AUDIT) ===\n{reply_text}"
+        news_header = "📰 === LIVE CRYPTO NEWS ===\n" + "\n".join(f"• {h}" for h in live_news[:3])
+        final_output = f"{news_header}\n\n" + "="*55 + f"\n\n⚡ === 3-BEAT TREND AUDITOR ({used_model}) ===\n{reply_text}"
         return jsonify({"status": "ok", "reply": final_output})
 
     except Exception as e:
