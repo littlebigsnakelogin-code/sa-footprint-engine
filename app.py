@@ -4291,62 +4291,52 @@ function drawAll() {
         // (Anchored to Level Price — NEVER flips on 1-second green/red candle color!)
         // =========================================================================
         // =========================================================================
-        // 3-BEAT ZERO-LAG TREND IGNITION & LOCK + STRICT 2-STAGE ABSORPTION ENGINE
-        // Beat 1: Origin Trap (Swing SMT / Confirmed Absorption / Reclaim / Broken Wall)
-        // Beat 2: Momentum Ignition & Fake Move Filter (Disp + 10s Pull + OIΔ Fuel)
-        // Beat 3: Persistent Trend Lock (Holds full trend until Origin Invalidated!)
+        // =========================================================================
+        // REAL-TIME DUAL-SIDE TRADE VALIDATOR (ZERO PAST-TREND BLOCKER, ZERO CANDLE-OPEN FLIP)
+        // Directly answers in real time: Is LONG Safe/Valid or Trap? Is SHORT Safe/Valid or Trap?
         // =========================================================================
         if (window._smtSyncVer !== dataVersion && peerCandles.length >= 10) {
             window._smtSyncVer = dataVersion;
             updateSmtRadar((symbol === 'BTCUSDT') ? 'ETHUSDT' : 'BTCUSDT');
         }
 
-        const evalWallFate = (wallPx, side, formedIdx, rcRange) => {
-            let brokenByClosed = false;
+        const isBidWallIntact = (wallPx, formedIdx) => {
             for (let m = formedIdx + 1; m < candles.length - 1; m++) {
-                if (side === 'bid' && candles[m].close < wallPx - domStep * 0.25) brokenByClosed = true;
-                if (side === 'ask' && candles[m].close > wallPx + domStep * 0.25) brokenByClosed = true;
+                if (candles[m].close < wallPx - domStep * 0.25) return false;
             }
-            const shiftDist = Math.max(domStep * 1.10, (rcRange || domStep) * 0.22);
-            if (side === 'bid') {
-                if (lastC.close < wallPx - domStep * 0.45) return 'BROKEN';
-                if (brokenByClosed) {
-                    return (prevClosedC.close > wallPx + domStep * 0.30 && lastC.close > wallPx + domStep * 0.30) ? 'RECLAIMED' : 'BROKEN';
-                }
-                return (lastC.close > wallPx + shiftDist) ? 'CONFIRMED' : 'ABSORBING';
-            } else {
-                if (lastC.close > wallPx + domStep * 0.45) return 'BROKEN';
-                if (brokenByClosed) {
-                    return (prevClosedC.close < wallPx - domStep * 0.30 && lastC.close < wallPx - domStep * 0.30) ? 'RECLAIMED' : 'BROKEN';
-                }
-                return (lastC.close < wallPx - shiftDist) ? 'CONFIRMED' : 'ABSORBING';
+            return lastC.close >= wallPx - domStep * 0.40;
+        };
+        const isAskWallIntact = (wallPx, formedIdx) => {
+            for (let m = formedIdx + 1; m < candles.length - 1; m++) {
+                if (candles[m].close > wallPx + domStep * 0.25) return false;
             }
+            return lastC.close <= wallPx + domStep * 0.40;
         };
 
-        const confirmedBidWalls = [], absorbingBidWalls = [], brokenBidWalls = [], reclaimedBidWalls = [];
-        const confirmedAskWalls = [], absorbingAskWalls = [], brokenAskWalls = [], reclaimedAskWalls = [];
+        const activeBidWalls = [], activeAskWalls = [];
+        const reclaimedBidWalls = [], reclaimedAskWalls = [];
+        const brokenBidWalls = [], brokenAskWalls = [];
         const domWallStatusMap = new Map();
-        const scanSet = candles.slice(-8);
-        const strictWallBench = Math.max(effCellBench * 2.10, heavyLvlBenchmark * 1.30);
+        const strictWallBench = Math.max(effCellBench * 1.95, heavyLvlBenchmark * 1.25);
 
-        scanSet.forEach((rc, sIdx) => {
-            const globalCandleIdx = candles.length - scanSet.length + sIdx;
-            const isRecent3 = sIdx >= Math.max(0, scanSet.length - 3);
+        structSet.forEach((rc, sIdx) => {
+            const globalCandleIdx = candles.length - structSet.length + sIdx;
+            const isRecent3 = sIdx >= Math.max(0, structSet.length - 3);
             if (isRecent3) {
                 if (rc.low < minActivePrice) minActivePrice = rc.low;
                 if (rc.high > maxActivePrice) maxActivePrice = rc.high;
             }
             const rcRange = Math.max(rc.high - rc.low, rawStep * 0.5);
             const rcClosePos = (rc.close - rc.low) / rcRange;
-            const strictBidZone = rc.low + rcRange * 0.32;
-            const strictAskZone = rc.high - rcRange * 0.32;
+            const strictBidZone = rc.low + rcRange * 0.34;
+            const strictAskZone = rc.high - rcRange * 0.34;
             const gList = groupFootprint(rc.footprint, rc.low, rc.high, domStep, rc.close, liveRestBench);
 
             for (let i = 0; i < gList.length; i++) {
                 const gl = gList[i];
                 const k = gl.price.toFixed(6);
                 if (isRecent3) {
-                    const recDomWt = (sIdx === scanSet.length - 1) ? 1.0 : ((sIdx === scanSet.length - 2) ? 0.50 : 0.20);
+                    const recDomWt = (sIdx === structSet.length - 1) ? 1.0 : ((sIdx === structSet.length - 2) ? 0.80 : 0.45);
                     let cur = stickyMap.get(k) || { buy: 0, sell: 0, bp: 0, ap: 0, lastFormedIdx: globalCandleIdx };
                     cur.buy += gl.buy * recDomWt;
                     cur.sell += gl.sell * recDomWt;
@@ -4368,76 +4358,78 @@ function drawAll() {
                 const clusTot = clusSell + clusBuy;
                 const clusBPct = clusTot > 0 ? (clusSell / clusTot) * 100 : 0;
                 const clusAPct = clusTot > 0 ? (clusBuy / clusTot) * 100 : 0;
-                const isHeavyChurn = clusTot >= strictWallBench * 1.75 && clusBPct >= 43 && clusAPct >= 43;
+                const isHeavyChurn = clusTot >= strictWallBench * 1.70 && clusBPct >= 43 && clusAPct >= 43;
                 const bRestHere = bidMap.get(k) || 0;
                 const aRestHere = askMap.get(k) || 0;
                 const rawD = rawDomCluster.get(k);
 
-                const bidHeldCandle = rc.close >= gl.price + domStep * 0.25 && (rc.close >= rc.open || rcClosePos >= 0.48);
-                const askHeldCandle = rc.close <= gl.price - domStep * 0.25 && (rc.close <= rc.open || rcClosePos <= 0.52);
+                const bidRotated = rc.close > gl.price + domStep * 0.35 && (rc.close >= rc.open || rcClosePos >= 0.48);
+                const askRotated = rc.close < gl.price - domStep * 0.35 && (rc.close <= rc.open || rcClosePos <= 0.52);
 
-                const hitBidWall = gl.price <= strictBidZone && bidHeldCandle && (
-                    (clusSell >= strictWallBench && clusBPct >= 65 && gl.sell >= effCellBench * 1.15)
+                const hitBid = gl.price <= strictBidZone && bidRotated && (
+                    (clusSell >= strictWallBench && clusBPct >= 64 && gl.sell >= effCellBench * 1.05)
                     || isHeavyChurn
-                    || (gl.sell >= effCellBench * 1.50 && bRestHere >= Math.max(liveRestBench * 1.80, effCellBench * 1.40))
-                    || (rawD && rawD.iceBid >= effCellBench * 1.25)
+                    || (gl.sell >= effCellBench * 1.40 && bRestHere >= Math.max(liveRestBench * 1.65, effCellBench * 1.30))
+                    || (rawD && rawD.iceBid >= effCellBench * 1.10)
                 );
 
-                const hitAskWall = gl.price >= strictAskZone && askHeldCandle && (
-                    (clusBuy >= strictWallBench && clusAPct >= 65 && gl.buy >= effCellBench * 1.15)
+                const hitAsk = gl.price >= strictAskZone && askRotated && (
+                    (clusBuy >= strictWallBench && clusAPct >= 64 && gl.buy >= effCellBench * 1.05)
                     || isHeavyChurn
-                    || (gl.buy >= effCellBench * 1.50 && aRestHere >= Math.max(liveRestBench * 1.80, effCellBench * 1.40))
-                    || (rawD && rawD.iceAsk >= effCellBench * 1.25)
+                    || (gl.buy >= effCellBench * 1.40 && aRestHere >= Math.max(liveRestBench * 1.65, effCellBench * 1.30))
+                    || (rawD && rawD.iceAsk >= effCellBench * 1.10)
                 );
 
-                if (hitBidWall) {
-                    const strengthX = Number((clusSell / Math.max(effCellBench, 0.001)).toFixed(1));
-                    const fate = evalWallFate(gl.price, 'bid', globalCandleIdx, rcRange);
-                    const wObj = { price: gl.price, vol: Math.round(clusSell), pct: Math.round(clusBPct), x: strengthX, fate, age: scanSet.length - 1 - sIdx };
+                const age = structSet.length - 1 - sIdx;
 
-                    if (fate === 'CONFIRMED') {
+                if (hitBid) {
+                    const intact = isBidWallIntact(gl.price, globalCandleIdx);
+                    const wObj = { price: gl.price, vol: Math.round(clusSell), pct: Math.round(clusBPct), x: Number((clusSell / Math.max(effCellBench, 0.001)).toFixed(1)), age };
+                    let brokeBefore = false;
+                    for (let m = globalCandleIdx + 1; m < candles.length - 1; m++) {
+                        if (candles[m].close < gl.price - domStep * 0.25) brokeBefore = true;
+                    }
+                    if (intact && !brokeBefore) {
                         rBidAbs++;
-                        confirmedBidWalls.push(wObj);
+                        activeBidWalls.push(wObj);
                         domWallStatusMap.set(k, { state: 'BID_INTACT', ...wObj });
-                    } else if (fate === 'RECLAIMED') {
+                    } else if (brokeBefore && lastC.close > gl.price + domStep * 0.30) {
                         rBidAbs++;
                         reclaimedBidWalls.push(wObj);
+                        activeBidWalls.push(wObj);
                         domWallStatusMap.set(k, { state: 'BID_RECLAIMED', ...wObj });
-                    } else if (fate === 'ABSORBING') {
-                        absorbingBidWalls.push(wObj);
-                        if (!domWallStatusMap.has(k)) domWallStatusMap.set(k, { state: 'BID_ABSORBING', ...wObj });
                     } else {
                         brokenBidWalls.push(wObj);
                         if (!domWallStatusMap.has(k)) domWallStatusMap.set(k, { state: 'BID_BROKEN', ...wObj });
                     }
                 }
 
-                if (hitAskWall) {
-                    const strengthX = Number((clusBuy / Math.max(effCellBench, 0.001)).toFixed(1));
-                    const fate = evalWallFate(gl.price, 'ask', globalCandleIdx, rcRange);
-                    const wObj = { price: gl.price, vol: Math.round(clusBuy), pct: Math.round(clusAPct), x: strengthX, fate, age: scanSet.length - 1 - sIdx };
-
-                    if (fate === 'CONFIRMED') {
+                if (hitAsk) {
+                    const intact = isAskWallIntact(gl.price, globalCandleIdx);
+                    const wObj = { price: gl.price, vol: Math.round(clusBuy), pct: Math.round(clusAPct), x: Number((clusBuy / Math.max(effCellBench, 0.001)).toFixed(1)), age };
+                    let brokeBefore = false;
+                    for (let m = globalCandleIdx + 1; m < candles.length - 1; m++) {
+                        if (candles[m].close > gl.price + domStep * 0.25) brokeBefore = true;
+                    }
+                    if (intact && !brokeBefore) {
                         rAskAbs++;
-                        confirmedAskWalls.push(wObj);
+                        activeAskWalls.push(wObj);
                         domWallStatusMap.set(k, { state: 'ASK_INTACT', ...wObj });
-                    } else if (fate === 'RECLAIMED') {
+                    } else if (brokeBefore && lastC.close < gl.price - domStep * 0.30) {
                         rAskAbs++;
                         reclaimedAskWalls.push(wObj);
+                        activeAskWalls.push(wObj);
                         domWallStatusMap.set(k, { state: 'ASK_RECLAIMED', ...wObj });
-                    } else if (fate === 'ABSORBING') {
-                        absorbingAskWalls.push(wObj);
-                        if (!domWallStatusMap.has(k)) domWallStatusMap.set(k, { state: 'ASK_ABSORBING', ...wObj });
                     } else {
                         brokenAskWalls.push(wObj);
                         if (!domWallStatusMap.has(k)) domWallStatusMap.set(k, { state: 'ASK_BROKEN', ...wObj });
                     }
                 }
 
-                if (sIdx >= Math.max(0, scanSet.length - 2)) {
+                if (sIdx >= Math.max(0, structSet.length - 2)) {
                     const stHere = domWallStatusMap.get(k)?.state || '';
-                    if (stHere !== 'ASK_INTACT' && gl.buy > gl.sell * 2.6 && gl.buy >= effCellBench * 1.6 && rc.close > gl.price + domStep * 0.4 && lastC.close >= gl.price) dispBullLevels++;
-                    if (stHere !== 'BID_INTACT' && gl.sell > gl.buy * 2.6 && gl.sell >= effCellBench * 1.6 && rc.close < gl.price - domStep * 0.4 && lastC.close <= gl.price) dispBearLevels++;
+                    if (stHere !== 'ASK_INTACT' && gl.buy > gl.sell * 2.5 && gl.buy >= effCellBench * 1.45 && rc.close > gl.price + domStep * 0.3 && lastC.close >= gl.price) dispBullLevels++;
+                    if (stHere !== 'BID_INTACT' && gl.sell > gl.buy * 2.5 && gl.sell >= effCellBench * 1.45 && rc.close < gl.price - domStep * 0.3 && lastC.close <= gl.price) dispBearLevels++;
                 }
             }
         });
@@ -4475,15 +4467,15 @@ function drawAll() {
             const totRawAp = aged10sAp + msFlashAp;
 
             const bidHeldAlive = (wStat && wStat.state === 'BID_INTACT') || (
-                lastC.close > p + domStep * 0.80 && prevClosedC.close >= p - domStep * 0.25
-                && rawD.iceBid >= effCellBench * 1.20 && st.sell > st.buy * 1.80
+                lastC.close > p + domStep * 0.65 && prevClosedC.close >= p - domStep * 0.25
+                && rawD.iceBid >= effCellBench * 1.10 && st.sell > st.buy * 1.75
             );
             const askCapAlive = !bidHeldAlive && ((wStat && wStat.state === 'ASK_INTACT') || (
-                lastC.close < p - domStep * 0.80 && prevClosedC.close <= p + domStep * 0.25
-                && rawD.iceAsk >= effCellBench * 1.20 && st.buy > st.sell * 1.80
+                lastC.close < p - domStep * 0.65 && prevClosedC.close <= p + domStep * 0.25
+                && rawD.iceAsk >= effCellBench * 1.10 && st.buy > st.sell * 1.75
             ));
-            const absBidAlive = !bidHeldAlive && (wStat && wStat.state === 'BID_ABSORBING');
-            const absAskAlive = !askCapAlive && (wStat && wStat.state === 'ASK_ABSORBING');
+            const absBidAlive = false;
+            const absAskAlive = false;
             const brkBidAlive = !bidHeldAlive && (wStat && wStat.state === 'BID_BROKEN');
             const brkAskAlive = !askCapAlive && (wStat && wStat.state === 'ASK_BROKEN');
             const reclaimBidAlive = (wStat && wStat.state === 'BID_RECLAIMED');
@@ -4530,25 +4522,36 @@ function drawAll() {
             : ((totMsBidAdd - totFlashBp) - (totMsAskAdd - totFlashAp));
         const msSrvLabel = srvMs.dir_label || '⚪MS:NEU';
 
-        const curRvol = (lastC.volume || 0) / avgFlowVol;
-        const curPoc = lastC.poc != null ? lastC.poc : (lastC.high + lastC.low) * 0.5;
-        const cRange = Math.max(lastC.high - lastC.low, rawStep * 0.5);
-        const closePos = (lastC.close - lastC.low) / cRange;
+        // CANDLE-OPEN CONTINUITY (No fake flip when a new candle opens!)
+        const curVol = lastC.volume || 0;
+        const isFreshCandle = curVol < avgFlowVol * 0.28;
+        const effVol = isFreshCandle ? (curVol + (prevClosedC.volume || 0)) : curVol;
+        const effBuyVol = isFreshCandle ? ((lastC.buy_volume || 0) + (prevClosedC.buy_volume || 0)) : (lastC.buy_volume || 0);
+        const effSellVol = isFreshCandle ? ((lastC.sell_volume || 0) + (prevClosedC.sell_volume || 0)) : (lastC.sell_volume || 0);
+        const effDelta = effBuyVol - effSellVol;
+        const effBuyPct = effVol > 0 ? Math.round((effBuyVol / effVol) * 100) : 50;
+        const effSellPct = 100 - effBuyPct;
+        const effRvol = effVol / Math.max(avgFlowVol, 0.001);
 
-        let sPocUp = 0, sPocDn = 0;
-        const last4 = candles.slice(-4);
-        for (let m = 1; m < last4.length; m++) {
-            if (last4[m].poc != null && last4[m - 1].poc != null) {
-                if (last4[m].poc > last4[m - 1].poc) sPocUp++;
-                else if (last4[m].poc < last4[m - 1].poc) sPocDn++;
-            }
-        }
+        const curPoc = lastC.poc != null ? lastC.poc : (lastC.high + lastC.low) * 0.5;
+        const prevPoc = prevClosedC.poc != null ? prevClosedC.poc : (prevClosedC.high + prevClosedC.low) * 0.5;
+        const activePoc = isFreshCandle ? prevPoc : curPoc;
+
+        const effHi = isFreshCandle ? Math.max(lastC.high, prevClosedC.high) : lastC.high;
+        const effLo = isFreshCandle ? Math.min(lastC.low, prevClosedC.low) : lastC.low;
+        const effOpen = isFreshCandle ? prevClosedC.open : lastC.open;
+        const effRange = Math.max(effHi - effLo, rawStep * 0.5);
+        const effClosePos = (lastC.close - effLo) / effRange;
+
+        const execTot = totExecBuy + totExecSell;
+        const execBuyPct = execTot > 0 ? Math.round((totExecBuy / execTot) * 100) : 50;
+        const execSellPct = 100 - execBuyPct;
 
         const oiActive = oiState.active && (Date.now() - oiState.updatedAt < 30000);
         const oiDeltaVal = oiActive ? oiState.oiDelta : 0;
         const oiMode = oiActive ? (oiState.consistency || 'FLAT') : 'STANDBY';
-        const oiUnwinding = oiActive && oiDeltaVal < 0 && (oiMode === 'CONSISTENT_DOWN' || oiMode === 'MILD_DOWN');
         const oiBuilding = oiActive && oiDeltaVal > 0 && (oiMode === 'CONSISTENT_UP' || oiMode === 'MILD_UP');
+        const oiUnwinding = oiActive && oiDeltaVal < 0 && (oiMode === 'CONSISTENT_DOWN' || oiMode === 'MILD_DOWN');
         const oiTxt = oiActive
             ? `OI:${oiDeltaVal >= 0 ? '+' : ''}${fmt(oiDeltaVal)}(${oiBuilding ? 'Build' : (oiUnwinding ? 'Unwind' : 'Flat')})`
             : 'OI:SYNC';
@@ -4556,175 +4559,117 @@ function drawAll() {
         const htfBias = (htfFlow && htfFlow.bias) ? htfFlow.bias : 'NEU';
         const htfLbl = (htfFlow && htfFlow.label) ? htfFlow.label : 'HTF:SYNC';
 
-        const sortBest = arr => arr.slice().sort((a, b) => (a.age - b.age) || (b.vol - a.vol));
-        const bestConfBid = sortBest(confirmedBidWalls.concat(reclaimedBidWalls))[0] || null;
-        const bestConfAsk = sortBest(confirmedAskWalls.concat(reclaimedAskWalls))[0] || null;
-        const bestAbsBid = sortBest(absorbingBidWalls)[0] || null;
-        const bestAbsAsk = sortBest(absorbingAskWalls)[0] || null;
-        const bestBrkBid = sortBest(brokenBidWalls)[0] || null;
-        const bestBrkAsk = sortBest(brokenAskWalls)[0] || null;
+        const nearestBidWall = activeBidWalls.filter(w => w.price <= lastC.close + domStep * 0.5).sort((a, b) => b.price - a.price)[0] || null;
+        const nearestAskWall = activeAskWalls.filter(w => w.price >= lastC.close - domStep * 0.5).sort((a, b) => a.price - b.price)[0] || null;
+        const freshBrkBid = brokenBidWalls.filter(w => w.age <= 2 && lastC.close < w.price - domStep * 0.3).sort((a, b) => a.age - b.age)[0] || null;
+        const freshBrkAsk = brokenAskWalls.filter(w => w.age <= 2 && lastC.close > w.price + domStep * 0.3).sort((a, b) => a.age - b.age)[0] || null;
 
-        const allMags = nakedPocs.map(n => ({ p: n.price, lbl: `nPOC:${n.price.toFixed(dec)}` }))
-            .concat(unfinishedLevels.map(u => ({ p: u.price, lbl: `${u.type}:${u.price.toFixed(dec)}` })));
-        const magAbove = allMags.filter(m => m.p > lastC.close).sort((a, b) => a.p - b.p)[0] || null;
-        const magBelow = allMags.filter(m => m.p < lastC.close).sort((a, b) => b.p - a.p)[0] || null;
+        const askCapBlockingLong = nearestAskWall !== null && (nearestAskWall.price - lastC.close) <= domStep * 6.0;
+        const bidHeldBlockingShort = nearestBidWall !== null && (lastC.close - nearestBidWall.price) <= domStep * 6.0;
 
-        // =========================================================================
-        // BEAT 1 (ORIGIN TRAP) + BEAT 2 (IGNITION & FAKE FILTER) + BEAT 3 (TREND LOCK)
-        // 100% LTF Zero-Lag & Mirror-Symmetrical (HTF Never Blocks!)
-        // =========================================================================
-        const hasBullSmt = smtState.bias === 1;
-        const hasBearSmt = smtState.bias === -1;
+        const activeSellKnife = (lastC.close < effOpen) && (lastC.close < activePoc - domStep * 0.20) && (effClosePos <= 0.35) && (effSellPct >= 58 || dispBearLevels > dispBullLevels) && !nearestBidWall;
+        const activeBuyRocket = (lastC.close > effOpen) && (lastC.close > activePoc + domStep * 0.20) && (effClosePos >= 0.65) && (effBuyPct >= 58 || dispBullLevels > dispBearLevels) && !nearestAskWall;
 
-        const bullOriginTrap = (bestConfBid !== null) || (reclaimedBidWalls.length > 0) || hasBullSmt || (bestBrkAsk !== null && lastC.close > bestBrkAsk.price + domStep * 0.4);
-        const bearOriginTrap = (bestConfAsk !== null) || (reclaimedAskWalls.length > 0) || hasBearSmt || (bestBrkBid !== null && lastC.close < bestBrkBid.price - domStep * 0.4);
+        // INDEPENDENT LONG & SHORT VALIDATORS (100% MIRROR SYMMETRICAL)
+        const longBlockers = [];
+        if (askCapBlockingLong) longBlockers.push(`ASK-CAP@${nearestAskWall.price.toFixed(dec)}(${nearestAskWall.x}x)`);
+        if (freshBrkBid && !nearestBidWall) longBlockers.push(`BID-WALL-BROKEN@${freshBrkBid.price.toFixed(dec)}`);
+        if (activeSellKnife) longBlockers.push(`LIVE-SELL-KNIFE(S:${effSellPct}%)`);
 
-        const recent6Low = Math.min(...candles.slice(-6).map(x => x.low));
-        const recent6High = Math.max(...candles.slice(-6).map(x => x.high));
-        const bullOriginPx = bestConfBid ? bestConfBid.price : (hasBullSmt && smtState.invalidPx ? smtState.invalidPx : (bestBrkAsk ? bestBrkAsk.price : recent6Low));
-        const bearOriginPx = bestConfAsk ? bestConfAsk.price : (hasBearSmt && smtState.invalidPx ? smtState.invalidPx : (bestBrkBid ? bestBrkBid.price : recent6High));
+        const longSupports = [];
+        if (nearestBidWall) longSupports.push(`BID-HELD@${nearestBidWall.price.toFixed(dec)}(${nearestBidWall.x}x)`);
+        if (reclaimedBidWalls.length > 0) longSupports.push(`STOP-HUNT-RECLAIM`);
+        if (freshBrkAsk) longSupports.push(`ASK-WALL-BROKEN@${freshBrkAsk.price.toFixed(dec)}`);
+        if (lastC.close > activePoc + domStep * 0.20) longSupports.push(`ABOVE-POC(${activePoc.toFixed(dec)})`);
+        if (dispBullLevels > dispBearLevels) longSupports.push(`BUY-DISP(${dispBullLevels})`);
+        if (aged10sPullDelta < -effCellBench * 0.18) longSupports.push(`10s-ASK-PULLED`);
+        if (effBuyPct >= 55 && effDelta > 0 && effClosePos >= 0.55) longSupports.push(`TAKER-BUY(${effBuyPct}%)`);
+        if (effSellPct >= 56 && effClosePos >= 0.58 && lastC.close >= effOpen) longSupports.push(`SELLERS-ABSORBED`);
+        if (nearBidRest > nearAskRest * 1.35 && nearBidRest >= effCellBench * 1.2) longSupports.push(`BID-BOOK-SUPPORT`);
 
-        let bullOriginTag = bestConfBid ? `BID-HELD@${bestConfBid.price.toFixed(dec)}` : (hasBullSmt ? 'SWING-SMT' : 'ASK-LIQ');
-        let bearOriginTag = bestConfAsk ? `ASK-CAP@${bestConfAsk.price.toFixed(dec)}` : (hasBearSmt ? 'SWING-SMT' : 'BID-LIQ');
-        if (reclaimedBidWalls.length > 0) bullOriginTag = `STOP-HUNT-BID@${reclaimedBidWalls[0].price.toFixed(dec)}`;
-        if (reclaimedAskWalls.length > 0) bearOriginTag = `STOP-HUNT-ASK@${reclaimedAskWalls[0].price.toFixed(dec)}`;
+        const shortBlockers = [];
+        if (bidHeldBlockingShort) shortBlockers.push(`BID-HELD@${nearestBidWall.price.toFixed(dec)}(${nearestBidWall.x}x)`);
+        if (freshBrkAsk && !nearestAskWall) shortBlockers.push(`ASK-WALL-BROKEN@${freshBrkAsk.price.toFixed(dec)}`);
+        if (activeBuyRocket) shortBlockers.push(`LIVE-BUY-DRIVE(B:${effBuyPct}%)`);
 
-        const fakeBullSpike = (
-            lastC.close > lastC.open
-            && !hasBullSmt && !bestConfBid && reclaimedBidWalls.length === 0
-            && (bestConfAsk !== null || (oiUnwinding && dispBullLevels === 0) || (curRvol < 0.80 && lastC.delta < effCellBench * 0.25))
-        );
-        const fakeBearDump = (
-            lastC.close < lastC.open
-            && !hasBearSmt && !bestConfAsk && reclaimedAskWalls.length === 0
-            && (bestConfBid !== null || (oiUnwinding && dispBearLevels === 0) || (curRvol < 0.80 && lastC.delta > -effCellBench * 0.25))
-        );
+        const shortSupports = [];
+        if (nearestAskWall) shortSupports.push(`ASK-CAP@${nearestAskWall.price.toFixed(dec)}(${nearestAskWall.x}x)`);
+        if (reclaimedAskWalls.length > 0) shortSupports.push(`STOP-HUNT-REJECT`);
+        if (freshBrkBid) shortSupports.push(`BID-WALL-BROKEN@${freshBrkBid.price.toFixed(dec)}`);
+        if (lastC.close < activePoc - domStep * 0.20) shortSupports.push(`BELOW-POC(${activePoc.toFixed(dec)})`);
+        if (dispBearLevels > dispBullLevels) shortSupports.push(`SELL-DISP(${dispBearLevels})`);
+        if (aged10sPullDelta > effCellBench * 0.18) shortSupports.push(`10s-BID-PULLED`);
+        if (effSellPct >= 55 && effDelta < 0 && effClosePos <= 0.45) shortSupports.push(`TAKER-SELL(${effSellPct}%)`);
+        if (effBuyPct >= 56 && effClosePos <= 0.42 && lastC.close <= effOpen) shortSupports.push(`BUYERS-CAPPED`);
+        if (nearAskRest > nearBidRest * 1.35 && nearAskRest >= effCellBench * 1.2) shortSupports.push(`ASK-BOOK-CAP`);
 
-        const bullMomentum = (
-            (dispBullLevels > dispBearLevels)
-            || (aged10sPullDelta < -effCellBench * 0.20)
-            || (lastC.delta >= effCellBench * 0.35 && curRvol >= 1.0 && closePos >= 0.58)
-            || (reclaimedBidWalls.length > 0 && lastC.close >= curPoc)
-        );
-        const bearMomentum = (
-            (dispBearLevels > dispBullLevels)
-            || (aged10sPullDelta > effCellBench * 0.20)
-            || (lastC.delta <= -effCellBench * 0.35 && curRvol >= 1.0 && closePos <= 0.42)
-            || (reclaimedAskWalls.length > 0 && lastC.close <= curPoc)
-        );
-
-        const bullOiOk = !oiUnwinding || reclaimedBidWalls.length > 0 || hasBullSmt || (bestConfBid && bestConfBid.x >= 2.8);
-        const bearOiOk = !oiUnwinding || reclaimedAskWalls.length > 0 || hasBearSmt || (bestConfAsk && bestConfAsk.x >= 2.8);
-
-        const bullAbovePoc = (lastC.close > curPoc) || (lastC.close >= curPoc && closePos >= 0.60);
-        const bearBelowPoc = (lastC.close < curPoc) || (lastC.close <= curPoc && closePos <= 0.40);
-
-        const bullIgnition = bullOriginTrap && bullMomentum && bullOiOk && !bestConfAsk && !fakeBullSpike && bullAbovePoc;
-        const bearIgnition = bearOriginTrap && bearMomentum && bearOiOk && !bestConfBid && !fakeBearDump && bearBelowPoc;
-
-        // Beat 3: Persistent Trend Lock (Updates ONLY on fresh server dataVersion — holds entire wave!)
-        if (!window._trendLock || window._trendLock.sym !== symbol || window._trendLock.tf !== tf) {
-            window._trendLock = { sym: symbol, tf: tf, ver: -1, dir: 'NONE', originPx: null, entryPx: null, tag: '', barsHeld: 0, lastStart: 0 };
+        let rawLongStatus = 'WAIT', rawLongReason = 'No Buy Proof Yet', rawLongCol = '#ffca28';
+        if (longBlockers.length > 0) {
+            rawLongStatus = 'TRAP'; rawLongReason = longBlockers[0]; rawLongCol = '#ff5252';
+        } else if (longSupports.length >= 2 && (lastC.close >= activePoc - domStep * 0.15 || nearestBidWall !== null)) {
+            rawLongStatus = 'VALID'; rawLongReason = longSupports.slice(0, 2).join(' + '); rawLongCol = '#00e676';
+        } else if (longSupports.length === 1) {
+            rawLongStatus = 'WAIT'; rawLongReason = `${longSupports[0]} (Need 1 More)`; rawLongCol = '#00e5ff';
         }
-        const TL = window._trendLock;
-        if (TL.ver !== dataVersion) {
-            TL.ver = dataVersion;
-            if (TL.dir !== 'NONE' && lastC.start !== TL.lastStart) {
-                TL.lastStart = lastC.start;
-                TL.barsHeld++;
-            }
 
-            if (TL.dir === 'BULL') {
-                const originBroken = (prevClosedC.close < TL.originPx - domStep * 0.35) || (lastC.close < TL.originPx - domStep * 1.6);
-                if (bearIgnition) {
-                    TL.dir = 'BEAR'; TL.originPx = bearOriginPx; TL.entryPx = lastC.close; TL.tag = bearOriginTag; TL.barsHeld = 0; TL.lastStart = lastC.start;
-                } else if (originBroken) {
-                    TL.dir = 'NONE'; TL.originPx = null; TL.entryPx = null; TL.tag = ''; TL.barsHeld = 0;
-                } else if (bestConfBid && bestConfBid.price > TL.originPx && lastC.close > bestConfBid.price + domStep * 1.2) {
-                    TL.originPx = bestConfBid.price;
-                    TL.tag = `TRAIL-BID@${bestConfBid.price.toFixed(dec)}`;
-                }
-            } else if (TL.dir === 'BEAR') {
-                const originBroken = (prevClosedC.close > TL.originPx + domStep * 0.35) || (lastC.close > TL.originPx + domStep * 1.6);
-                if (bullIgnition) {
-                    TL.dir = 'BULL'; TL.originPx = bullOriginPx; TL.entryPx = lastC.close; TL.tag = bullOriginTag; TL.barsHeld = 0; TL.lastStart = lastC.start;
-                } else if (originBroken) {
-                    TL.dir = 'NONE'; TL.originPx = null; TL.entryPx = null; TL.tag = ''; TL.barsHeld = 0;
-                } else if (bestConfAsk && bestConfAsk.price < TL.originPx && lastC.close < bestConfAsk.price - domStep * 1.2) {
-                    TL.originPx = bestConfAsk.price;
-                    TL.tag = `TRAIL-ASK@${bestConfAsk.price.toFixed(dec)}`;
-                }
+        let rawShortStatus = 'WAIT', rawShortReason = 'No Sell Proof Yet', rawShortCol = '#ffca28';
+        if (shortBlockers.length > 0) {
+            rawShortStatus = 'TRAP'; rawShortReason = shortBlockers[0]; rawShortCol = '#ff5252';
+        } else if (shortSupports.length >= 2 && (lastC.close <= activePoc + domStep * 0.15 || nearestAskWall !== null)) {
+            rawShortStatus = 'VALID'; rawShortReason = shortSupports.slice(0, 2).join(' + '); rawShortCol = '#ff1744';
+        } else if (shortSupports.length === 1) {
+            rawShortStatus = 'WAIT'; rawShortReason = `${shortSupports[0]} (Need 1 More)`; rawShortCol = '#ff9100';
+        }
+
+        if (!window._valLatch || window._valLatch.sym !== symbol || window._valLatch.tf !== tf) {
+            window._valLatch = {
+                sym: symbol, tf: tf, ver: -1,
+                lSt: rawLongStatus, lRsn: rawLongReason, lCol: rawLongCol, lDrop: 0,
+                sSt: rawShortStatus, sRsn: rawShortReason, sCol: rawShortCol, sDrop: 0
+            };
+        }
+        const VL = window._valLatch;
+        if (VL.ver !== dataVersion) {
+            VL.ver = dataVersion;
+            if (rawLongStatus === 'TRAP' || rawLongStatus === 'VALID' || VL.lSt !== 'VALID') {
+                VL.lSt = rawLongStatus; VL.lRsn = rawLongReason; VL.lCol = rawLongCol; VL.lDrop = 0;
             } else {
-                if (bullIgnition && !bearIgnition) {
-                    TL.dir = 'BULL'; TL.originPx = bullOriginPx; TL.entryPx = lastC.close; TL.tag = bullOriginTag; TL.barsHeld = 0; TL.lastStart = lastC.start;
-                } else if (bearIgnition && !bullIgnition) {
-                    TL.dir = 'BEAR'; TL.originPx = bearOriginPx; TL.entryPx = lastC.close; TL.tag = bearOriginTag; TL.barsHeld = 0; TL.lastStart = lastC.start;
-                }
+                VL.lDrop++;
+                if (VL.lDrop >= 2) { VL.lSt = rawLongStatus; VL.lRsn = rawLongReason; VL.lCol = rawLongCol; VL.lDrop = 0; }
+            }
+            if (rawShortStatus === 'TRAP' || rawShortStatus === 'VALID' || VL.sSt !== 'VALID') {
+                VL.sSt = rawShortStatus; VL.sRsn = rawShortReason; VL.sCol = rawShortCol; VL.sDrop = 0;
+            } else {
+                VL.sDrop++;
+                if (VL.sDrop >= 2) { VL.sSt = rawShortStatus; VL.sRsn = rawShortReason; VL.sCol = rawShortCol; VL.sDrop = 0; }
             }
         }
 
-        let htfTag = '';
-        if (TL.dir === 'BULL') htfTag = htfBias === 'BULL' ? ' [WT]' : (htfBias === 'BEAR' ? ' [CT]' : '');
-        else if (TL.dir === 'BEAR') htfTag = htfBias === 'BEAR' ? ' [WT]' : (htfBias === 'BULL' ? ' [CT]' : '');
+        const longIcon = VL.lSt === 'VALID' ? '✅' : (VL.lSt === 'TRAP' ? '🛑' : '⏳');
+        const shortIcon = VL.sSt === 'VALID' ? '✅' : (VL.sSt === 'TRAP' ? '🛑' : '⏳');
+        const longShortCol = VL.lSt === 'VALID' ? '#00e676' : (VL.lSt === 'TRAP' ? '#ff5252' : '#ffca28');
+        const shortDispCol = VL.sSt === 'VALID' ? '#ff1744' : (VL.sSt === 'TRAP' ? '#ff5252' : '#ffca28');
 
-        let rawState = 'WAIT';
-        let scalpFinalTxt = `⏳ WAIT — NO TREND IGNITION YET`;
+        let scalpFinalTxt = `⏳ WAIT (NO CLEAR EDGE)`;
         let scalpFinalCol = '#ffca28';
-        let battleWinner = `⏳ [${tf.toUpperCase()}] NO 3-BEAT TREND IGNITION — WAIT FOR TRAP + SHIFT`;
+        let battleWinner = `⚖️ [${tf.toUpperCase()}] WAIT — LONG:${VL.lSt} | SHORT:${VL.sSt}`;
         let bwCol = '#ffca28';
 
-        if (TL.dir === 'BULL') {
-            const isPullback = (lastC.close < curPoc || lastC.close < lastC.open);
-            rawState = isPullback ? 'BULL_TREND_PULLBACK' : 'BULL_TREND_IGNITION';
-            scalpFinalCol = isPullback ? '#00e5ff' : '#00e676';
-            scalpFinalTxt = isPullback
-                ? `📈 IN UPTREND (Pullback | Hold > ${TL.originPx.toFixed(dec)})${htfTag}`
-                : `🚀 TREND LONG${htfTag} (${TL.tag} | Inval:${TL.originPx.toFixed(dec)})`;
-            battleWinner = isPullback
-                ? `📈 UPTREND LOCKED: Pullback Holding Above Origin ${TL.originPx.toFixed(dec)} (NO SHORT!)`
-                : `🚀 UPTREND IGNITED (${TL.tag}) | Hold Above ${TL.originPx.toFixed(dec)}`;
-            bwCol = scalpFinalCol;
-        } else if (TL.dir === 'BEAR') {
-            const isPullback = (lastC.close > curPoc || lastC.close > lastC.open);
-            rawState = isPullback ? 'BEAR_TREND_PULLBACK' : 'BEAR_TREND_IGNITION';
-            scalpFinalCol = isPullback ? '#ff9100' : '#ff1744';
-            scalpFinalTxt = isPullback
-                ? `📉 IN DOWNTREND (Pullback | Hold < ${TL.originPx.toFixed(dec)})${htfTag}`
-                : `💥 TREND SHORT${htfTag} (${TL.tag} | Inval:${TL.originPx.toFixed(dec)})`;
-            battleWinner = isPullback
-                ? `📉 DOWNTREND LOCKED: Pullback Holding Below Origin ${TL.originPx.toFixed(dec)} (NO LONG!)`
-                : `💥 DOWNTREND IGNITED (${TL.tag}) | Hold Below ${TL.originPx.toFixed(dec)}`;
-            bwCol = scalpFinalCol;
-        } else if (bestConfBid && bestConfAsk) {
-            rawState = 'TRAPPED_RANGE';
-            scalpFinalTxt = `⚖️ TRAPPED RANGE: ✅BID@${bestConfBid.price.toFixed(dec)} vs ✅ASK@${bestConfAsk.price.toFixed(dec)}`;
-            scalpFinalCol = '#ffca28';
-            battleWinner = `⚖️ TWO-WAY WALL BOX — WAIT BREAKOUT OF RANGE!`;
-            bwCol = '#ffca28';
-        } else if (fakeBullSpike) {
-            rawState = 'FAKE_BULL_SPIKE';
-            scalpFinalTxt = `🚫 FAKE BULL SPIKE (${bestConfAsk ? 'Ask-Cap Overhead' : 'Short-Cover/LowFuel'} — NO LONG)`;
+        if (VL.lSt === 'VALID' && VL.sSt !== 'VALID') {
+            scalpFinalTxt = `✅ LONG VALID (${longSupports[0] || 'BUY FLOW'})`;
+            scalpFinalCol = '#00e676';
+            battleWinner = `✅ LONG VALID: ${VL.lRsn} | SHORT: ${VL.sSt}`;
+            bwCol = '#00e676';
+        } else if (VL.sSt === 'VALID' && VL.lSt !== 'VALID') {
+            scalpFinalTxt = `✅ SHORT VALID (${shortSupports[0] || 'SELL FLOW'})`;
+            scalpFinalCol = '#ff1744';
+            battleWinner = `✅ SHORT VALID: ${VL.sRsn} | LONG: ${VL.lSt}`;
+            bwCol = '#ff1744';
+        } else if (VL.lSt === 'TRAP' && VL.sSt === 'TRAP') {
+            scalpFinalTxt = `⚖️ TRAPPED BOX (BOTH SIDES BLOCKED)`;
             scalpFinalCol = '#ffab00';
-            battleWinner = `🚫 FAKE MOVE FILTERED: Up-Move Without Origin Trap / Fresh OI!`;
+            battleWinner = `⚖️ TWO-WAY WALL BOX: Bid@${nearestBidWall ? nearestBidWall.price.toFixed(dec) : '--'} vs Ask@${nearestAskWall ? nearestAskWall.price.toFixed(dec) : '--'}`;
             bwCol = '#ffab00';
-        } else if (fakeBearDump) {
-            rawState = 'FAKE_BEAR_DUMP';
-            scalpFinalTxt = `🚫 FAKE BEAR DUMP (${bestConfBid ? 'Bid-Held Below' : 'Long-Unwind/LowFuel'} — NO SHORT)`;
-            scalpFinalCol = '#ffab00';
-            battleWinner = `🚫 FAKE MOVE FILTERED: Down-Move Without Origin Trap / Fresh OI!`;
-            bwCol = '#ffab00';
-        } else if (bestAbsBid && !bestAbsAsk) {
-            rawState = 'BID_ABSORBING';
-            scalpFinalTxt = `⏳ BID ABSORBING @ ${bestAbsBid.price.toFixed(dec)} (${bestAbsBid.x}x) — WAIT IGNITION`;
-            scalpFinalCol = '#00e5ff';
-            battleWinner = `⏳ HEAVY BID ABSORBING @ ${bestAbsBid.price.toFixed(dec)} — WAIT SHIFT + MOMENTUM!`;
-            bwCol = '#00e5ff';
-        } else if (bestAbsAsk && !bestAbsBid) {
-            rawState = 'ASK_ABSORBING';
-            scalpFinalTxt = `⏳ ASK ABSORBING @ ${bestAbsAsk.price.toFixed(dec)} (${bestAbsAsk.x}x) — WAIT IGNITION`;
-            scalpFinalCol = '#ff9100';
-            battleWinner = `⏳ HEAVY ASK ABSORBING @ ${bestAbsAsk.price.toFixed(dec)} — WAIT SHIFT + MOMENTUM!`;
-            bwCol = '#ff9100';
         }
 
         const intraFinalCol = htfBias === 'BULL' ? '#00e676' : (htfBias === 'BEAR' ? '#ff5252' : '#90a4ae');
@@ -4738,40 +4683,44 @@ function drawAll() {
             vTitle.style.overflow = 'hidden';
             vTitle.style.textOverflow = 'ellipsis';
             vBox.style.borderColor = scalpFinalCol;
-            vBox.style.background = TL.dir === 'BULL' ? 'rgba(0, 200, 83, 0.14)' : (TL.dir === 'BEAR' ? 'rgba(255, 23, 68, 0.14)' : 'rgba(20, 25, 38, 0.92)');
-            vTitle.innerHTML = `<span style="color:${scalpFinalCol};font-weight:bold;">⚡ [${tf.toUpperCase()}]: ${scalpFinalTxt}</span><span style="color:#546e7a;margin:0 8px;">|</span><span style="color:${intraFinalCol};font-weight:bold;">${intraFinalTxt}</span>`;
+            vBox.style.background = (VL.lSt === 'VALID' && VL.sSt !== 'VALID') ? 'rgba(0, 200, 83, 0.14)' : ((VL.sSt === 'VALID' && VL.lSt !== 'VALID') ? 'rgba(255, 23, 68, 0.14)' : 'rgba(20, 25, 38, 0.92)');
+            vTitle.innerHTML = `<span style="color:${longShortCol};font-weight:bold;">${longIcon} LONG: ${VL.lSt} (${VL.lRsn})</span><span style="color:#546e7a;margin:0 8px;">|</span><span style="color:${shortDispCol};font-weight:bold;">${shortIcon} SHORT: ${VL.sSt} (${VL.sRsn})</span><span style="color:#546e7a;margin:0 8px;">|</span><span style="color:${intraFinalCol};font-weight:bold;">${oiTxt}</span>`;
             if (vReasons) {
                 vReasons.style.display = 'none';
                 vReasons.innerText = '';
             }
         }
 
-        const fmtWall = w => w ? `${w.price.toFixed(dec)} (Vol:${fmt(w.vol)} | ${w.x}x | ${w.pct}%)` : 'None';
+        const allMags = nakedPocs.map(n => ({ p: n.price, lbl: `nPOC:${n.price.toFixed(dec)}` }))
+            .concat(unfinishedLevels.map(u => ({ p: u.price, lbl: `${u.type}:${u.price.toFixed(dec)}` })));
+        const magAbove = allMags.filter(m => m.p > lastC.close).sort((a, b) => a.p - b.p)[0] || null;
+        const magBelow = allMags.filter(m => m.p < lastC.close).sort((a, b) => b.p - a.p)[0] || null;
+
         const scalpMeterList = [
-            { name: '1. [Beat 3] Active Trend Lock & Origin SL', state: TL.dir === 'BULL' ? 'BULL' : (TL.dir === 'BEAR' ? 'BEAR' : 'NEU'), val: TL.dir !== 'NONE' ? `${TL.dir} (${TL.tag} | Inval:${TL.originPx.toFixed(dec)} | ${TL.barsHeld}c)` : 'NO LOCK (WAIT)' },
-            { name: '2. [Beat 1] Persistent Swing SMT (30c Pivot)', state: smtState.bias === 1 ? 'BULL' : (smtState.bias === -1 ? 'BEAR' : 'NEU'), val: smtState.text },
-            { name: '3. [Beat 1] Confirmed BID-HELD (+ Shift)', state: bestConfBid ? 'BULL' : 'NEU', val: fmtWall(bestConfBid) },
-            { name: '4. [Beat 1] Confirmed ASK-CAP (+ Shift)', state: bestConfAsk ? 'BEAR' : 'NEU', val: fmtWall(bestConfAsk) },
-            { name: '5. [Beat 2] Fake Move Filter (Fuel Check)', state: (fakeBullSpike || fakeBearDump) ? 'NEU' : (bullIgnition ? 'BULL' : (bearIgnition ? 'BEAR' : 'NEU')), val: fakeBullSpike ? '🚫FAKE BULL SPIKE' : (fakeBearDump ? '🚫FAKE BEAR DUMP' : 'CLEAR') },
-            { name: '6. [Beat 2] Displacement (2c) & Verified 10sPΔ', state: (dispBullLevels > dispBearLevels || aged10sPullDelta < -effCellBench * 0.20) ? 'BULL' : ((dispBearLevels > dispBullLevels || aged10sPullDelta > effCellBench * 0.20) ? 'BEAR' : 'NEU'), val: `⚡Disp:${dispBullLevels}B/${dispBearLevels}S | 10sPΔ:${aged10sPullDelta >= 0 ? '+' : ''}${fmt(aged10sPullDelta)}` },
-            { name: '7. 💔 Broken / Liquidated Walls', state: bestBrkAsk && !bestBrkBid ? 'BULL' : (bestBrkBid && !bestBrkAsk ? 'BEAR' : 'NEU'), val: `BrkBid:${bestBrkBid ? bestBrkBid.price.toFixed(dec) : '--'} | BrkAsk:${bestBrkAsk ? bestBrkAsk.price.toFixed(dec) : '--'}` },
-            { name: '8. Open Interest Fuel (Raw)', state: oiBuilding ? (TL.dir === 'BEAR' ? 'BEAR' : 'BULL') : 'NEU', val: oiTxt }
+            { name: '1. LONG Decision Gate (Real-Time)', state: VL.lSt === 'VALID' ? 'BULL' : (VL.lSt === 'TRAP' ? 'BEAR' : 'NEU'), val: `${VL.lSt}: ${VL.lRsn}` },
+            { name: '2. SHORT Decision Gate (Real-Time)', state: VL.sSt === 'VALID' ? 'BEAR' : (VL.sSt === 'TRAP' ? 'BULL' : 'NEU'), val: `${VL.sSt}: ${VL.sRsn}` },
+            { name: '3. Active Floor (BID-HELD Support)', state: nearestBidWall ? 'BULL' : 'NEU', val: nearestBidWall ? `${nearestBidWall.price.toFixed(dec)} (${nearestBidWall.x}x | ${nearestBidWall.pct}%)` : 'None' },
+            { name: '4. Active Ceiling (ASK-CAP Resist)', state: nearestAskWall ? 'BEAR' : 'NEU', val: nearestAskWall ? `${nearestAskWall.price.toFixed(dec)} (${nearestAskWall.x}x | ${nearestAskWall.pct}%)` : 'None' },
+            { name: '5. Fresh Broken Walls (Liquidation)', state: freshBrkAsk && !freshBrkBid ? 'BULL' : (freshBrkBid && !freshBrkAsk ? 'BEAR' : 'NEU'), val: `BrkBid:${freshBrkBid ? freshBrkBid.price.toFixed(dec) : '--'} | BrkAsk:${freshBrkAsk ? freshBrkAsk.price.toFixed(dec) : '--'}` },
+            { name: '6. Live Taker Flow (Candle-Open Safe)', state: effBuyPct >= 55 ? 'BULL' : (effSellPct >= 55 ? 'BEAR' : 'NEU'), val: `Buy:${effBuyPct}% vs Sell:${effSellPct}% | Δ:${effDelta >= 0 ? '+' : ''}${fmt(effDelta)} | RVOL:${effRvol.toFixed(1)}x` },
+            { name: '7. Price vs Active POC', state: lastC.close > activePoc + domStep * 0.20 ? 'BULL' : (lastC.close < activePoc - domStep * 0.20 ? 'BEAR' : 'NEU'), val: `Px:${lastC.close.toFixed(dec)} vs POC:${activePoc.toFixed(dec)}` },
+            { name: '8. Verified 10s Wall Pulls & Disp', state: (dispBullLevels > dispBearLevels || aged10sPullDelta < -effCellBench * 0.18) ? 'BULL' : ((dispBearLevels > dispBullLevels || aged10sPullDelta > effCellBench * 0.18) ? 'BEAR' : 'NEU'), val: `⚡Disp:${dispBullLevels}B/${dispBearLevels}S | 10sPΔ:${aged10sPullDelta >= 0 ? '+' : ''}${fmt(aged10sPullDelta)}` }
         ];
 
         const intraMeterList = [
-            { name: '1. HTF Context (Non-Blocking [WT/CT])', state: htfBias === 'BULL' ? 'BULL' : (htfBias === 'BEAR' ? 'BEAR' : 'NEU'), val: `${htfLbl} (Score:${htfFlow.score || 0})` },
-            { name: '2. 4-Candle POC Migration', state: sPocUp > sPocDn ? 'BULL' : (sPocDn > sPocUp ? 'BEAR' : 'NEU'), val: `Up:${sPocUp}↑ vs Dn:${sPocDn}↓ | CurPOC:${curPoc.toFixed(dec)}` },
-            { name: '3. Session Cumulative Delta (CVD)', state: (macroInfo && macroInfo.totalCvd > 0) ? 'BULL' : ((macroInfo && macroInfo.totalCvd < 0) ? 'BEAR' : 'NEU'), val: `CVD:${macroInfo ? fmt(macroInfo.totalCvd) : 0}` },
-            { name: '4. Nearest Upper Magnet (TP)', state: 'NEU', val: magAbove ? magAbove.lbl : 'None' },
-            { name: '5. Nearest Lower Magnet (TP)', state: 'NEU', val: magBelow ? magBelow.lbl : 'None' },
-            { name: '6. Day High / Low Reference', state: 'NEU', val: `CDH:${dayLevels.cdh ? dayLevels.cdh.toFixed(dec) : '--'} | CDL:${dayLevels.cdl ? dayLevels.cdl.toFixed(dec) : '--'} | PDH:${dayLevels.pdh ? dayLevels.pdh.toFixed(dec) : '--'} | PDL:${dayLevels.pdl ? dayLevels.pdl.toFixed(dec) : '--'}` },
-            { name: '7. Live Absorbing Alert (Wait Shift)', state: 'NEU', val: `Bid:${bestAbsBid ? bestAbsBid.price.toFixed(dec) : '--'} | Ask:${bestAbsAsk ? bestAbsAsk.price.toFixed(dec) : '--'}` },
-            { name: '8. Resting Book Depth (8-Step)', state: 'NEU', val: `Bids:${fmt(nearBidRest)} vs Asks:${fmt(nearAskRest)}` }
+            { name: '1. Live Open Interest Fuel', state: 'NEU', val: oiTxt },
+            { name: '2. HTF Context (Info Only — Non-Blocking)', state: htfBias === 'BULL' ? 'BULL' : (htfBias === 'BEAR' ? 'BEAR' : 'NEU'), val: `${htfLbl} (Score:${htfFlow.score || 0})` },
+            { name: '3. Resting Book (8-Step Near Price)', state: nearBidRest > nearAskRest * 1.35 ? 'BULL' : (nearAskRest > nearBidRest * 1.35 ? 'BEAR' : 'NEU'), val: `Bids:${fmt(nearBidRest)} vs Asks:${fmt(nearAskRest)}` },
+            { name: '4. Nearest Target Above (Long TP)', state: 'NEU', val: magAbove ? magAbove.lbl : 'None' },
+            { name: '5. Nearest Target Below (Short TP)', state: 'NEU', val: magBelow ? magBelow.lbl : 'None' },
+            { name: '6. Day High / Low Reference', state: 'NEU', val: `CDH:${dayLevels.cdh ? dayLevels.cdh.toFixed(dec) : '--'} | CDL:${dayLevels.cdl ? dayLevels.cdl.toFixed(dec) : '--'}` },
+            { name: '7. Session CVD & 3c Exec', state: execBuyPct >= 55 ? 'BULL' : (execSellPct >= 55 ? 'BEAR' : 'NEU'), val: `3c B:${execBuyPct}%/S:${execSellPct}% | CVD:${macroInfo ? fmt(macroInfo.totalCvd) : 0}` },
+            { name: '8. Swing SMT Radar (Info)', state: smtState.bias === 1 ? 'BULL' : (smtState.bias === -1 ? 'BEAR' : 'NEU'), val: smtState.text }
         ];
 
-        const sBullCnt = scalpMeterList.filter(x => x.state === 'BULL').length;
-        const sBearCnt = scalpMeterList.filter(x => x.state === 'BEAR').length;
-        const sNeuCnt = scalpMeterList.filter(x => x.state === 'NEU').length;
+        const sBullCnt = longSupports.length;
+        const sBearCnt = shortSupports.length;
+        const sNeuCnt = longBlockers.length + shortBlockers.length;
         const iBullCnt = intraMeterList.filter(x => x.state === 'BULL').length;
         const iBearCnt = intraMeterList.filter(x => x.state === 'BEAR').length;
         const iNeuCnt = intraMeterList.filter(x => x.state === 'NEU').length;
@@ -4789,21 +4738,20 @@ function drawAll() {
 
             document.getElementById('meterModalBody').innerHTML = `
                 <div class="rule-sec" style="grid-column: 1 / -1; border-color:${scalpFinalCol}; background:#0e1422;">
-                    <h4 style="color:${scalpFinalCol};">⚡ 3-BEAT TREND IGNITION & PERSISTENT SWING SMT MONITOR (ZERO HTF LAG)</h4>
-                    <div style="display:flex; flex-wrap:wrap; gap:12px; font-size:11.5px; line-height:1.6;">
-                        <span><b>Trend Lock:</b> <code style="color:${scalpFinalCol};">${scalpFinalTxt}</code></span>
-                        <span><b>Swing SMT:</b> <code style="color:#00e5ff;">${smtState.text}</code></span>
-                        <span><b>HTF Tag:</b> <code style="color:${intraFinalCol};">${htfLbl}</code></span>
-                        <span><b>OI Fuel:</b> <code style="color:#69f0ae;">${oiTxt}</code></span>
-                        <span><b>Magnets:</b> <code style="color:#ffeb3b;">Up:${magAbove ? magAbove.lbl : '--'} | Dn:${magBelow ? magBelow.lbl : '--'}</code></span>
+                    <h4 style="color:${scalpFinalCol};">🎯 REAL-TIME TRADE DECISION VALIDATOR (ZERO PAST-CANDLE BLOCKER)</h4>
+                    <div style="display:flex; flex-wrap:wrap; gap:14px; font-size:11.5px; line-height:1.6;">
+                        <span><b>LONG Gate:</b> <code style="color:${longShortCol};">${longIcon} ${VL.lSt} (${VL.lRsn})</code></span>
+                        <span><b>SHORT Gate:</b> <code style="color:${shortDispCol};">${shortIcon} ${VL.sSt} (${VL.sRsn})</code></span>
+                        <span><b>OI:</b> <code style="color:#69f0ae;">${oiTxt}</code></span>
+                        <span><b>HTF:</b> <code style="color:${intraFinalCol};">${htfLbl}</code></span>
                     </div>
                 </div>
                 <div class="rule-sec" style="border-color:${scalpFinalCol};">
-                    <h4 style="color:${scalpFinalCol};">🎯 [${tf.toUpperCase()}] 3-BEAT IGNITION & STRICT WALLS</h4>
+                    <h4 style="color:${scalpFinalCol};">⚡ [${tf.toUpperCase()}] LIVE ORDERFLOW VALIDATION</h4>
                     ${renderRows(scalpMeterList)}
                 </div>
                 <div class="rule-sec" style="border-color:${intraFinalCol};">
-                    <h4 style="color:${intraFinalCol};">🌊 CONTEXT, HTF & LIQUIDITY MAGNETS</h4>
+                    <h4 style="color:${intraFinalCol};">🌊 CONTEXT, OI & MAGNET TARGETS</h4>
                     ${renderRows(intraMeterList)}
                 </div>
             `;
@@ -4813,28 +4761,43 @@ function drawAll() {
             symbol: symbol,
             timeframe: tf,
             live_price: lastC.close,
-            engine_state: rawState,
-            engine_summary: scalpFinalTxt,
-            trend_lock: {
-                direction: TL.dir,
-                origin_invalidation_price: TL.originPx,
-                ignition_entry_price: TL.entryPx,
-                origin_reason: TL.tag,
-                bars_held: TL.barsHeld,
-                htf_tag: htfTag.trim()
+            long_validator: {
+                status: VL.lSt,
+                summary_reason: VL.lRsn,
+                blockers_danger: longBlockers,
+                supporting_proofs: longSupports,
+                suggested_sl_wall: nearestBidWall ? nearestBidWall.price : null,
+                nearest_tp_magnet: magAbove ? magAbove.lbl : null
             },
-            fake_move_filter: {
-                fake_bull_spike_detected: fakeBullSpike,
-                fake_bear_dump_detected: fakeBearDump
+            short_validator: {
+                status: VL.sSt,
+                summary_reason: VL.sRsn,
+                blockers_danger: shortBlockers,
+                supporting_proofs: shortSupports,
+                suggested_sl_wall: nearestAskWall ? nearestAskWall.price : null,
+                nearest_tp_magnet: magBelow ? magBelow.lbl : null
             },
-            persistent_swing_smt: {
-                bias: smtState.bias,
-                text: smtState.text,
-                pivot_price: smtState.pivotPx || null,
-                invalidation_price: smtState.invalidPx || null,
-                target_price: smtState.targetPx || null
+            active_walls: {
+                nearest_bid_held_support: nearestBidWall,
+                nearest_ask_cap_resistance: nearestAskWall,
+                fresh_broken_bid_wall: freshBrkBid,
+                fresh_broken_ask_wall: freshBrkAsk,
+                reclaimed_bid_walls: reclaimedBidWalls.slice(-2),
+                reclaimed_ask_walls: reclaimedAskWalls.slice(-2)
             },
-            recent_10_candles: candles.slice(-10).map(x => ({
+            live_orderflow: {
+                active_poc: activePoc,
+                effective_buy_pct: effBuyPct,
+                effective_sell_pct: effSellPct,
+                effective_delta: Math.round(effDelta),
+                effective_rvol: Number(effRvol.toFixed(2)),
+                displacement_bull_2c: dispBullLevels,
+                displacement_bear_2c: dispBearLevels,
+                verified_10s_pull_delta: Math.round(aged10sPullDelta),
+                resting_book_8step: { bids: Math.round(nearBidRest), asks: Math.round(nearAskRest) },
+                session_cvd: macroInfo ? Math.round(macroInfo.totalCvd) : 0
+            },
+            recent_8_candles: candles.slice(-8).map(x => ({
                 t: new Date(x.start).toTimeString().slice(0, 5),
                 o: x.open, h: x.high, l: x.low, c: x.close,
                 vol: Math.round(x.volume || 0),
@@ -4842,39 +4805,9 @@ function drawAll() {
                 delta: Math.round(x.delta || 0),
                 poc: x.poc
             })),
-            strict_absorption_walls: {
-                confirmed_bid_held: confirmedBidWalls.slice(-3),
-                confirmed_ask_cap: confirmedAskWalls.slice(-3),
-                reclaimed_stop_hunt_bid: reclaimedBidWalls.slice(-2),
-                reclaimed_stop_hunt_ask: reclaimedAskWalls.slice(-2),
-                absorbing_wait_shift_bid: absorbingBidWalls.slice(-2),
-                absorbing_wait_shift_ask: absorbingAskWalls.slice(-2),
-                broken_liquidated_bid: brokenBidWalls.slice(-3),
-                broken_liquidated_ask: brokenAskWalls.slice(-3)
-            },
-            orderflow_facts: {
-                displacement_bull_2c: dispBullLevels,
-                displacement_bear_2c: dispBearLevels,
-                verified_10s_pull_delta: Math.round(aged10sPullDelta),
-                poc_steps_4c: `Up:${sPocUp} / Dn:${sPocDn}`,
-                session_cvd: macroInfo ? Math.round(macroInfo.totalCvd) : 0,
-                resting_book_8step: { bids: Math.round(nearBidRest), asks: Math.round(nearAskRest) }
-            },
-            open_interest: {
-                active: oiActive,
-                oi: oiActive ? Math.round(oiState.oi) : null,
-                oi_delta: oiActive ? Math.round(oiDeltaVal * 100) / 100 : null,
-                consistency: oiMode,
-                label: oiTxt
-            },
+            open_interest: { active: oiActive, oi_delta: oiActive ? Math.round(oiDeltaVal * 100) / 100 : null, label: oiTxt },
             htf_context: htfFlow,
-            reference_levels: {
-                cdh: dayLevels.cdh, cdl: dayLevels.cdl, pdh: dayLevels.pdh, pdl: dayLevels.pdl,
-                nearest_magnet_above: magAbove ? magAbove.lbl : null,
-                nearest_magnet_below: magBelow ? magBelow.lbl : null,
-                naked_pocs: nakedPocs.slice(-4).map(n => n.price),
-                unfinished_business: unfinishedLevels.slice(-4).map(u => `${u.type}@${u.price}`)
-            }
+            reference_levels: { cdh: dayLevels.cdh, cdl: dayLevels.cdl, pdh: dayLevels.pdh, pdl: dayLevels.pdl, mag_above: magAbove ? magAbove.lbl : null, mag_below: magBelow ? magBelow.lbl : null }
         };
 
         if (!showDOM || domW <= 0) return;
@@ -5597,50 +5530,42 @@ def api_ai_mentor():
     engine_data = data.get("engine_data", {})
 
     live_news = fetch_live_crypto_news(symbol)
-    news_block = "\n".join(live_news[:4]) if live_news else "No major breaking news."
+    news_block = "\n".join(live_news[:3]) if live_news else "No major breaking news."
 
-    tl = engine_data.get("trend_lock", {})
-    smt = engine_data.get("persistent_swing_smt", {})
-    fake_f = engine_data.get("fake_move_filter", {})
-    walls = engine_data.get("strict_absorption_walls", {})
-    facts = engine_data.get("orderflow_facts", {})
-    htf = engine_data.get("htf_context", {})
+    lv = engine_data.get("long_validator", {})
+    sv = engine_data.get("short_validator", {})
+    walls = engine_data.get("active_walls", {})
+    flow = engine_data.get("live_orderflow", {})
     oi = engine_data.get("open_interest", {})
+    htf = engine_data.get("htf_context", {})
     refs = engine_data.get("reference_levels", {})
-    recent_10 = engine_data.get("recent_10_candles", [])
-    e_state = engine_data.get("engine_state", "WAIT")
-    e_sum = engine_data.get("engine_summary", "WAIT")
+    recent_8 = engine_data.get("recent_8_candles", [])
 
     candle_lines = "\n".join(
         f"  {c.get('t')} | O:{c.get('o')} H:{c.get('h')} L:{c.get('l')} C:{c.get('c')} | Vol:{c.get('vol')}({c.get('rvol')}x) | Δ:{c.get('delta')} | POC:{c.get('poc')}"
-        for c in recent_10
-    ) or "  No candle table."
+        for c in recent_8
+    ) or "  No candles."
 
     context_block = f"""
-BHASHA NIYAM: 100% saaf देसी HINGLISH (Roman Hindi) me jawab de.
+BHASHA NIYAM: 100% seedhi, saaf देसी HINGLISH (Roman Hindi) me jawab de.
 
-HONESTY & TREND-LOCK RULES (KABHI MAT TODNA):
-1. Zabardasti Buy ya Sell bilkul MAT bolna!
-2. Agar `trend_lock.direction` = NONE hai (ya `engine_state` = WAIT / TRAPPED_RANGE / BID_ABSORBING / ASK_ABSORBING / FAKE_BULL_SPIKE / FAKE_BEAR_DUMP hai), toh seedha bol: **"⏳ WAIT — ABHI 3-BEAT TREND IGNITION CONFIRM NAHI HUA HAI"**.
-3. Agar `fake_bull_spike_detected` ya `fake_bear_dump_detected` TRUE hai, toh trader ko saaf warn kar ki bina origin trap aur bina fresh OI ke ye fake spike / short-covering trap hai.
-4. Agar `trend_lock.direction` = BULL ya BEAR LOCKED hai, toh pullback par panic karke ulta signal MAT de — jab tak `origin_invalidation_price` intact hai, trend ko hold karne ya pullback re-entry ka plan de.
-5. HTF opposite hone par `[CT]` tight SL aur nearest Magnet TP bol, par LTF Trend Ignition ko cancel mat kar.
+REAL-TIME VALIDATOR RULES (STRICT ALIGNMENT WITH SCREEN):
+1. Purane trend ke naam par trader ka sahi live setup KABHI block mat kar! Sirf LIVE orderflow aur ACTIVE walls dekh kar faisla de.
+2. Agar `long_validator.status` = VALID hai, toh trader ko saaf bol ki LONG ke liye rasta saaf hai aur live orderflow support kar raha hai (supporting proofs aur SL/TP bata).
+3. Agar `long_validator.status` = TRAP hai, toh turant trader ko bacha — exact blocker (`ASK-CAP`, `BID-WALL-BROKEN`, ya `LIVE-SELL-KNIFE`) bata kar rok de!
+4. Exact yahi rule `short_validator` ke liye lagana hai (100% symmetrical).
+5. Agar dono `WAIT` hain, toh zabardasti Buy/Sell mat bol — seedha bol ki abhi live proof pura nahi hua, kis 1 event/price par confirm hoga wo bata.
 
-LIVE 3-BEAT TREND ENGINE DATA ({symbol} | {timeframe} | Live Px: {engine_data.get('live_price')}):
-- Engine State: {e_state} -> {e_sum}
-- Active Trend Lock: {json.dumps(tl)}
-- Fake Move Filter: {json.dumps(fake_f)}
-- Persistent Swing SMT (30c Pivot): {json.dumps(smt)}
-- Confirmed Walls (+Shift): BidHeld={json.dumps(walls.get('confirmed_bid_held', []))} | AskCap={json.dumps(walls.get('confirmed_ask_cap', []))}
-- Stop-Hunt Reclaims: Bid={json.dumps(walls.get('reclaimed_stop_hunt_bid', []))} | Ask={json.dumps(walls.get('reclaimed_stop_hunt_ask', []))}
-- Live Absorbing (Wait Shift): Bid={json.dumps(walls.get('absorbing_wait_shift_bid', []))} | Ask={json.dumps(walls.get('absorbing_wait_shift_ask', []))}
-- Broken/Liquidated Walls: BrkBid={json.dumps(walls.get('broken_liquidated_bid', []))} | BrkAsk={json.dumps(walls.get('broken_liquidated_ask', []))}
-- Orderflow Facts: {json.dumps(facts)}
-- Open Interest: {json.dumps(oi)}
-- HTF Context (Info Only): {json.dumps(htf)}
-- Ref Levels & Magnets: {json.dumps(refs)}
+LIVE REAL-TIME VALIDATOR DATA ({symbol} | {timeframe} | Live Px: {engine_data.get('live_price')}):
+- LONG GATE: {lv.get('status')} -> {lv.get('summary_reason')} | Blockers={json.dumps(lv.get('blockers_danger', []))} | Proofs={json.dumps(lv.get('supporting_proofs', []))} | SL Wall={lv.get('suggested_sl_wall')} | TP={lv.get('nearest_tp_magnet')}
+- SHORT GATE: {sv.get('status')} -> {sv.get('summary_reason')} | Blockers={json.dumps(sv.get('blockers_danger', []))} | Proofs={json.dumps(sv.get('supporting_proofs', []))} | SL Wall={sv.get('suggested_sl_wall')} | TP={sv.get('nearest_tp_magnet')}
+- ACTIVE WALLS: {json.dumps(walls)}
+- LIVE ORDERFLOW: {json.dumps(flow)}
+- OPEN INTEREST: {json.dumps(oi)}
+- HTF INFO (Non-Blocking): {json.dumps(htf)}
+- REF LEVELS: {json.dumps(refs)}
 
-LAST 10 CANDLES RAW OHLC & FOOTPRINT TABLE (Oldest -> Live):
+LAST 8 CANDLES RAW TABLE (Oldest -> Live):
 {candle_lines}
 
 LIVE NEWS:
@@ -5648,15 +5573,15 @@ LIVE NEWS:
 
     q_low = question.lower()
     if "main long trade dekh raha hu" in q_low:
-        task = "Trader LONG dekh raha hai. 4 sharp, honest Hinglish points me audit kar: (1) Verdict: ✅ VALID LONG (Trend Locked) / ⏳ WAIT IGNITION / 🚫 FAKE SPIKE YA TRAP, (2) Beat 1 & Beat 2 check (Swing SMT, Confirmed BID-HELD, Fake Spike filter, OI fuel aur overhead ASK-CAP khatra), (3) 10-candle price action & Trend Lock status, (4) Exact Invalidation SL (Origin Wall ke niche) aur Magnet TP — ya WAIT ki condition."
+        task = "Trader abhi LONG entry lene wala hai. 4 chhote, direct Hinglish points me bata: (1) Verdict: ✅ LONG VALID (Enter) / 🛑 LONG TRAP (Bach Ja, Mat Le) / ⏳ WAIT, (2) Live Orderflow Proofs jo LONG ke sath hain, (3) Koi real Blocker/Danger (overhead ASK-CAP, broken Bid wall, live selling) hai ya rasta saaf hai?, (4) Exact SL (Bid wall ke piche) aur Target Magnet."
     elif "main short trade dekh raha hu" in q_low:
-        task = "Trader SHORT dekh raha hai. 4 sharp, honest Hinglish points me audit kar: (1) Verdict: ✅ VALID SHORT (Trend Locked) / ⏳ WAIT IGNITION / 🚫 FAKE DUMP YA TRAP, (2) Beat 1 & Beat 2 check (Swing SMT, Confirmed ASK-CAP, Fake Dump filter, OI fuel aur niche BID-HELD khatra), (3) 10-candle price action & Trend Lock status, (4) Exact Invalidation SL (Origin Wall ke upar) aur Magnet TP — ya WAIT ki condition."
+        task = "Trader abhi SHORT entry lene wala hai. 4 chhote, direct Hinglish points me bata: (1) Verdict: ✅ SHORT VALID (Enter) / 🛑 SHORT TRAP (Bach Ja, Mat Le) / ⏳ WAIT, (2) Live Orderflow Proofs jo SHORT ke sath hain, (3) Koi real Blocker/Danger (niche BID-HELD, broken Ask wall, live buying) hai ya rasta saaf hai?, (4) Exact SL (Ask wall ke piche) aur Target Magnet."
     elif (not q_low) or ("abhi live sa engine data ke hisab se" in q_low):
-        task = "4 sharp, honest Hinglish points me live market audit de: (1) Honest Verdict (Sirf Trend Lock active ho tabhi LONG/SHORT bol, warna seedha ⏳ WAIT ya 🚫 FAKE MOVE bol), (2) 3-Beat Breakdown: Origin Trap (Swing SMT / Walls), Ignition Fuel (Disp/10sPΔ/OI), aur 10-candle structure, (3) HTF [WT/CT] & Magnets, (4) Clear Execution Plan (Entry, Origin SL, Magnet TP) ya exact alert level."
+        task = "4 chhote, crystal-clear Hinglish points me bata: (1) Live Decision: LONG Gate aur SHORT Gate ka exact status (kaun sa VALID hai aur kaun sa TRAP), (2) Active BID-HELD / ASK-CAP walls aur live taker flow ka sach, (3) OI + HTF context, (4) Exact Action Plan (Entry, SL, TP ya Wait level)."
     else:
-        task = f'Trader ka sawal/observation: "{question}". Is sawal ka seedha, imandar jawab 100% Hinglish me 3-Beat Trend Lock, Swing SMT, Strict Walls, Fake Move Filter, OI aur 10-candle raw table ke base par de. Zabardasti trade mat bolna.'
+        task = f'Trader ka sawal: "{question}". Seedha is sawal ka 100% Hinglish me LONG/SHORT Validator, active walls, live orderflow, OI aur last 8 candles ke base par saaf jawab de.'
 
-    prompt = f"""Tu ek brutal, honest Institutional Orderflow Risk Auditor hai jo trader ko fake moves se bachata hai aur sirf asli trend ignition pakadwata hai.
+    prompt = f"""Tu ek sharp Real-Time Orderflow Risk Validator hai jo trader ke sahi setup ko confirm karta hai aur galat/trap entry se turant bachata hai.
 {context_block}
 
 TASK:
@@ -5751,7 +5676,7 @@ TASK:
             return jsonify({"status": "error", "message": f"Gemini fail hua ({last_err}). 30 sec ruk kar try kar."}), 500
 
         news_header = "📰 === LIVE CRYPTO NEWS ===\n" + "\n".join(f"• {h}" for h in live_news[:3])
-        final_output = f"{news_header}\n\n" + "="*55 + f"\n\n⚡ === 3-BEAT TREND AUDITOR ({used_model}) ===\n{reply_text}"
+        final_output = f"{news_header}\n\n" + "="*55 + f"\n\n🎯 === REAL-TIME TRADE VALIDATOR ({used_model}) ===\n{reply_text}"
         return jsonify({"status": "ok", "reply": final_output})
 
     except Exception as e:
