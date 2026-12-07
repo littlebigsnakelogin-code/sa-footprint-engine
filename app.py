@@ -2085,83 +2085,43 @@ def home():
 
 <div id="ruleModal">
     <div style="display:flex; justify-content:space-between; align-items:center; border-bottom:1px solid #00e5ff; padding-bottom:8px; margin-bottom:12px; position:sticky; top:0; background:#0b0e16; z-index:2;">
-        <b style="color:#00e5ff; font-size:14px;">⚡ SA INSTITUTIONAL FOOTPRINT, 2-TIER DOM &amp; AMT ENGINE V6 — COMPLETE MASTER RULEBOOK</b>
+        <b style="color:#00e5ff; font-size:14px;">⚡ SA 4-PILLAR UNIFIED ORDERFLOW ENGINE — MASTER RULEBOOK</b>
         <button class="btn" onclick="toggleRules()" style="background:#ff1744;color:#fff;border:none;padding:4px 12px;font-weight:bold;">✕ CLOSE</button>
     </div>
 
-    <div class="rule-sec" style="border-color:#00e5ff;">
-        <h4 style="color:#00e5ff;">1. TWO-TIER DOM ARCHITECTURE: LIVE MILLISECOND FLOW (⚡ms&Delta;) vs &ge;10s AGED WALL REACTION (🎭10sP&Delta;)</h4>
-        • <b>Category 1 — Millisecond Live DOM Flow (<code>0ms to &lt;10s</code> | DOM &amp; Decision Window Only):</b> Tracks every millisecond order addition (<code>msAdd</code>), flash cancellation (<code>⚡msF</code>), and iceberg reload (<code>🧊+</code>).<br>
-        &nbsp;&nbsp;&rarr; <b>Formula:</b> <code>ms&Delta; = (Live Bid Adds &minus; Bid Flash Pulls) &minus; (Live Ask Adds &minus; Ask Flash Pulls)</code>.<br>
-        &nbsp;&nbsp;&rarr; <b>Positive <code>ms&Delta; (+)</code>:</b> Net millisecond liquidity is adding on Bids &amp; pulling from Asks = <b>🟢 Bullish Micro-Drive (Buy Pressure)</b>.<br>
-        &nbsp;&nbsp;&rarr; <b>Negative <code>ms&Delta; (&minus;)</code>:</b> Net millisecond liquidity is adding on Asks &amp; pulling from Bids = <b>🔴 Bearish Micro-Drive (Sell Pressure)</b>.<br>
-        • <b>Category 2 — &ge;10-Second Institutional Resting Wall Reaction (<code>10s, 20s, 1h+ Old</code> | DOM + Footprint + Pill + HUD):</b> Tracks heavy resting heatmap walls when price approaches within <b>18 steps</b>:<br>
-        &nbsp;&nbsp;&rarr; <b><code>🎭10sP</code> (Aged Wall Pulled):</b> Resting wall was canceled right as price approached = <b>Fake Liquidity / Spoof Trap!</b><br>
-        &nbsp;&nbsp;&rarr; <b><code>🛡️10sAbs</code> (Aged Wall Absorbed):</b> Resting wall stayed firm and absorbed incoming market orders = <b>Real Institutional Defense!</b>
-    </div>
-
-    <div class="rule-sec" style="border-color:#ff4081;">
-        <h4 style="color:#ff4081;">2. CANDLE PILL &amp; HUD 10s PULLING DELTA (P&Delta; = 10s+ Bid Pulled &minus; 10s+ Ask Pulled)</h4>
-        • <b>Strict Purity Rule:</b> Footprint cells, Top-Left HUD, and Candle Pills ONLY display verified <b>&ge;10s Aged Resting Wall Pulls</b> (never polluted by millisecond HFT noise).<br>
-        • <b>Negative P&Delta; (<code>10sAP &gt; 10sBP</code>) + Bullish Close:</b> Heavy resting Ask wall above price was a FAKE SPOOF WALL and got pulled as price approached &rarr; <b>🟢 BULLISH VACUUM EXPANSION!</b><br>
-        • <b>Positive P&Delta; (<code>10sBP &gt; 10sAP</code>) + Bearish Close:</b> Heavy resting Bid wall below price was a FAKE SUPPORT WALL and got pulled as price approached &rarr; <b>🔴 BEARISH VACUUM DUMP!</b>
-    </div>
-
     <div class="rule-sec" style="border-color:#00e676;">
-        <h4 style="color:#00e676;">3. PASSIVE ICEBERG ABSORPTION (🛡️ / 🧊BID-HELD / 🧊ASK-CAP) &amp; CANDLE-CLOSE WALL INVALIDATION</h4>
-        • <b>🧊 BID-HELD (Passive Bid Absorption — Bullish Support):</b> Aggressive Taker Sellers hit the Bid heavily (<code>Sell &ge; 58%</code> or Iceberg Reload <code>🧊+</code>), but price fails to break down and rotates up. Sellers are trapped!<br>
-        • <b>🧊 ASK-CAP (Passive Ask Absorption — Bearish Resistance):</b> Aggressive Taker Buyers lift the Ask heavily (<code>Buy &ge; 58%</code> or Iceberg Reload <code>🧊+</code>), but price fails to break up and rotates down. Buyers are capped!<br>
-        • <b>Selected-Timeframe Candle-Close Wall Purging Rule:</b><br>
-        &nbsp;&nbsp;&rarr; While the current candle on your selected timeframe (<code>1m / 5m / 15m</code>) is still open, <code>BID-HELD</code> and <code>ASK-CAP</code> tolerate small intra-candle stop-hunt wicks (up to 3.5 steps) in case price reclaims the level before close.<br>
-        &nbsp;&nbsp;&rarr; The moment a <b>Closed Candle on your selected timeframe closes BELOW a <code>BID-HELD</code> level</b> (or <b>ABOVE an <code>ASK-CAP</code> level</b>), that wall has <b>FAILED</b> and is immediately <b>PURGED (Removed)</b> from the DOM and Decision Score!
+        <h4 style="color:#00e676;">1. STRICT COLOR CODE (ZERO CONFUSION)</h4>
+        • <b style="color:#00e676;">🟢 GREEN (#00e676):</b> ONLY for <b>CONFIRMED REAL UPTREND / REAL BULL REVERSAL</b>.<br>
+        • <b style="color:#ff1744;">🔴 RED (#ff1744):</b> ONLY for <b>CONFIRMED REAL DOWNTREND / REAL BEAR REVERSAL</b>.<br>
+        • <b style="color:#ffab00;">🟡 AMBER / GOLD (#ffab00):</b> For <b>FAKE PUMP (BULL TRAP)</b>, <b>FAKE DUMP (SHORT TRAP)</b>, and <b>BALANCE / WAIT</b>. Traps NEVER show Green or Red!<br>
+        • <b style="color:#00e5ff;">🔵 CYAN / 🟠 ORANGE:</b> Active Trend Pullback (Temporary Halt — Hold Trend until Origin/Value breaks).
+    </div>
+
+    <div class="rule-sec" style="border-color:#00e5ff;">
+        <h4 style="color:#00e5ff;">2. PILLAR 1 — TREND &amp; VALUE MIGRATION (POC + VAH/VAL + VOLUME)</h4>
+        • Tracks <b>POC stepping up/down</b> and <b>Value Area (VAH/VAL)</b> across recent candles.<br>
+        • Price holding above rising POC/VAL with healthy RVOL = <b>Uptrend Intact</b>. Price below falling POC/VAH = <b>Downtrend Intact</b>.<br>
+        • Flat POC + Price stuck inside VAH-VAL = <b>Value Balance (No Trend — Wait Breakout)</b>.
     </div>
 
     <div class="rule-sec" style="border-color:#ffd700;">
-        <h4 style="color:#ffd700;">4. AGGRESSIVE DISPLACEMENT SWEEP (⚡) vs EFFORT-vs-RESULT DIVERGENCE</h4>
-        • <b>⚡ True Displacement Sweep:</b> One-sided aggressive Taker volume (<code>&ge; 2.5x</code> imbalance + above session benchmark) that eats through resting book orders and closes beyond the level. Creates <b>Fair Value Gaps (FVG / LVN)</b>.<br>
-        • <b>Effort vs Result Law:</b><br>
-        &nbsp;&nbsp;&rarr; Heavy Negative Delta (<code>&Delta; &lt; 0</code>) + Bullish/Upper-Half Candle Close = <b>Passive Bid Iceberg Absorbed All Selling (Bullish Reversal)</b>.<br>
-        &nbsp;&nbsp;&rarr; Heavy Positive Delta (<code>&Delta; &gt; 0</code>) + Bearish/Lower-Half Candle Close = <b>Passive Ask Iceberg Capped All Buying (Bearish Reversal)</b>.
-    </div>
-
-    <div class="rule-sec" style="border-color:#e040fb;">
-        <h4 style="color:#e040fb;">5. AUCTION MARKET THEORY (AMT), VALUE AREA (VAH / VAL / POC) &amp; MAGNET TARGETS</h4>
-        • <b>POC (Point of Control — Yellow Box):</b> Price level with the highest traded volume in the candle ("Fair Value"). Price holding above POC + POC stepping up (<code>POC-Up &uparrow;</code>) = Institutional Value Migration Up.<br>
-        • <b>VAH &amp; VAL (Blue Lines):</b> 70% Value Area High &amp; Low. Inside VAH-VAL is equilibrium/balance; outside is price discovery.<br>
-        • <b>🟡 nPOC (Naked POC Magnet):</b> Previous candle POC that has not yet been revisited. Acts as a high-probability liquidity magnet for Take-Profit (TP).<br>
-        • <b>🎯 UB-HIGH / UB-LOW (Unfinished Business):</b> Candle extreme high or low where BOTH Buy &amp; Sell volumes were active (incomplete auction). Market strongly gravitates back to sweep UB levels!
-    </div>
-
-    <div class="rule-sec" style="border-color:#29b6f6;">
-        <h4 style="color:#29b6f6;">6. 4-WAY OLD SWING HIGH / OLD SWING LOW LIQUIDITY ENGINE (LAST 6 CLOSED CANDLES)</h4>
-        1. <b>🎯 OLD LOW FAKE SWEEP &rarr; LONG REVERSAL:</b> Price sweeps below 6-candle Old Low, triggers stop-losses into a <code>🧊BID-HELD</code> / <code>🛡️10sAbs</code> wall, and reclaims back above the Old Low.<br>
-        2. <b>🎯 OLD HIGH FAKE SWEEP &rarr; SHORT REVERSAL:</b> Price sweeps above 6-candle Old High into an <code>🧊ASK-CAP</code> / <code>🛡️10sAbs</code> ceiling and rejects back below the Old High.<br>
-        3. <b>🚀 OLD HIGH REAL DISPLACEMENT BREAKOUT:</b> Price breaks above Old High with <code>⚡Bull Displacement</code> + positive <code>ms&Delta;</code> / pulled Ask walls + ZERO active <code>ASK-CAP</code>.<br>
-        4. <b>💥 OLD LOW REAL DISPLACEMENT BREAKDOWN:</b> Price breaks below Old Low with <code>⚡Bear Displacement</code> + negative <code>ms&Delta;</code> / pulled Bid walls + ZERO active <code>BID-HELD</code>.
-    </div>
-
-    <div class="rule-sec" style="border-color:#b388ff;">
-        <h4 style="color:#b388ff;">7. SMT DIVERGENCE RADAR (BTC vs ETH CORRELATION)</h4>
-        • <b>🚨 BULL SMT:</b> One asset sweeps its 6-candle Swing Low while its peer holds above its Swing Low = Institutional accumulation / stop-hunt at lows.<br>
-        • <b>🚨 BEAR SMT:</b> One asset sweeps its 6-candle Swing High while its peer fails to break its Swing High = Institutional distribution / exhaustion at highs.
-    </div>
-
-    <div class="rule-sec" style="border-color:#00bfa5;">
-        <h4 style="color:#00bfa5;">8. MECHANICAL 4-STEP TRADING PROTOCOL (HOW TO TAKE A TRADE)</h4>
-        1. <b>Wait for Location:</b> Avoid mid-range chop (40%–60%). Wait for price to test Old High/Low, VAH/VAL, FVG, or nPOC/UB magnet.<br>
-        2. <b>Check Footprint Pill &amp; Cells:</b> Confirm <code>🛡️ Absorption</code> (for reversal) or <code>⚡ Displacement + 10s Wall Pull</code> (for breakout).<br>
-        3. <b>Verify Live DOM &amp; 12-Factor Meter:</b> Ensure Score is <code>&ge; +34 (LONG)</code> or <code>&le; &minus;34 (SHORT)</code> with aligned <code>ms&Delta;</code> and intact <code>🧊BID-HELD / ASK-CAP</code>.<br>
-        4. <b>Execution &amp; Exit:</b> Place SL 1.5–2 steps beyond the defending absorption wall (exit immediately if a candle closes past the wall). Set TP at the nearest <code>🟡 nPOC</code> or <code>🎯 UB-HIGH/LOW</code> magnet!
+        <h4 style="color:#ffd700;">3. PILLAR 2 — FUEL CHECK: REAL MOVE vs FAKE MOVE (OI + CVD)</h4>
+        • <b>Real Move:</b> Price Up + <code>CVD(+)</code> + <code>OI(+) Building</code> (Fresh institutional longs) OR Price Down + <code>CVD(&minus;)</code> + <code>OI(+) Building</code> (Fresh shorts).<br>
+        • <b>Fake Move / Trap:</b> Price pumping while <code>OI(&minus;)</code> is unwinding (Short Covering) OR dumping while <code>OI(&minus;)</code> is unwinding (Long Unwind) &rarr; Flagged as <b>🟡 FAKE PUMP / FAKE DUMP</b>!
     </div>
 
     <div class="rule-sec" style="border-color:#ff4081;">
-        <h4 style="color:#ff4081;">9. V7 UPGRADE: VOLUME-WEIGHTED ABSORPTION, 3-STAGE SIGNALS &amp; BROKEN WALL MEMORY (💔BRK / 🔥SWP-RCLM)</h4>
-        • <b>Volume-Weighted Absorption:</b> <code>🧊BID-HELD</code> &amp; <code>🧊ASK-CAP</code> are weighted by their actual volume multiple (<code>1.5x to 3.2x+</code> benchmark) + close confirmation.<br>
-        • <b>3-Stage Signal Progression:</b><br>
-        &nbsp;&nbsp;&rarr; <b>Stage 1 (🛡️ Early Signal):</b> Heavy Volume <code>BID-HELD</code> (up close) or <code>ASK-CAP</code> (down close) alerts institutional presence.<br>
-        &nbsp;&nbsp;&rarr; <b>Stage 2 (🎯 Confirmed Signal):</b> Volume-Weighted Absorption + supporting <code>🎭10s Wall Pull (10sP&Delta;)</code> or <code>⚡ms&Delta;</code> in the same direction.<br>
-        &nbsp;&nbsp;&rarr; <b>Stage 3 (🚀 Full Expansion):</b> Stage 2 + <code>⚡Displacement</code> + <code>POC Migration</code> + <code>📈Consistent OI&Delta;</code>.<br>
-        • <b>Broken / Liquidated Wall Memory:</b> When an institutional wall breaks, it is remembered as <code>💔BRK-BID</code> or <code>💔BRK-ASK</code> (fueling aggressor continuation &amp; acting as a Breaker on retest). If price liquidates an old wall, builds a NEW heavy wall, and reclaims the level (<code>🔥SWP-RCLM</code>), it triggers a <b>Whale Stop-Hunt Reversal</b>!
+        <h4 style="color:#ff4081;">4. PILLAR 3 — LIVE INTENT (DOM + &ge;10s BID/ASK PULLED)</h4>
+        • <b>Ask Pulled (<code>10sP&Delta; &lt; 0</code>) + Price Up:</b> Makers cleared resistance &rarr; <b>Bullish Vacuum</b>.<br>
+        • <b>Bid Pulled (<code>10sP&Delta; &gt; 0</code>) + Price Down:</b> Makers removed support &rarr; <b>Bearish Vacuum</b>.<br>
+        • <b>Trap Intent:</b> Price rising while Bids are being pulled below = <b>Fake Pump Trap</b>!
+    </div>
+
+    <div class="rule-sec" style="border-color:#b388ff;">
+        <h4 style="color:#b388ff;">5. PILLAR 4 — TURN / EXIT WALLS (BID-HELD / ASK-CAP &amp; BROKEN WALLS)</h4>
+        • <b>✅ BID-HELD / ✅ ASK-CAP:</b> Strict extreme (32% zone, &ge;65% dominance, heavy volume) passive absorption wall holding price. Acts as <b>Trend Origin / Stop-Loss</b>.<br>
+        • <b>🔥 SWP-RCLM / 🔥 SWP-REJ:</b> Stop-hunt sweep + immediate reclaim of an institutional wall.<br>
+        • <b>💔 BRK-BID / 💔 BRK-ASK:</b> Wall liquidated on candle close &rarr; Fuel for continuation in breakout direction.
     </div>
 </div>
 
@@ -4282,18 +4242,9 @@ function drawAll() {
         const minInstCellFloor = (avgFlowVol / 10.0) * 0.95;
         const effCellBench = Math.max(tfAvgCellVol, minInstCellFloor);
 
-        // Selected Timeframe Candle-Close Wall Validity Helper:
-        // A Bid Wall is VALID while live candle is testing/wicking it (up to 3.5 steps),
-        // but IMMEDIATELY INVALID if a subsequent closed candle closed below it (or live runaway > 3.5 steps)!
         // =========================================================================
-        // =========================================================================
-        // UPGRADED WALL VALIDITY & BROKEN/RECLAIMED INSTITUTIONAL WALL TRACKER
-        // (Anchored to Level Price — NEVER flips on 1-second green/red candle color!)
-        // =========================================================================
-        // =========================================================================
-        // =========================================================================
-        // REAL-TIME DUAL-SIDE TRADE VALIDATOR (ZERO PAST-TREND BLOCKER, ZERO CANDLE-OPEN FLIP)
-        // Directly answers in real time: Is LONG Safe/Valid or Trap? Is SHORT Safe/Valid or Trap?
+        // 4-PILLAR UNIFIED ORDERFLOW ENGINE (POC/VA + OI/CVD + DOM/10sP + WALLS)
+        // Strict Color Discipline: Green=Bull Confirm, Red=Bear Confirm, Amber=Trap/Wait
         // =========================================================================
         if (window._smtSyncVer !== dataVersion && peerCandles.length >= 10) {
             window._smtSyncVer = dataVersion;
@@ -4336,7 +4287,7 @@ function drawAll() {
                 const gl = gList[i];
                 const k = gl.price.toFixed(6);
                 if (isRecent3) {
-                    const recDomWt = (sIdx === structSet.length - 1) ? 1.0 : ((sIdx === structSet.length - 2) ? 0.80 : 0.45);
+                    const recDomWt = (sIdx === structSet.length - 1) ? 1.0 : ((sIdx === structSet.length - 2) ? 0.85 : 0.55);
                     let cur = stickyMap.get(k) || { buy: 0, sell: 0, bp: 0, ap: 0, lastFormedIdx: globalCandleIdx };
                     cur.buy += gl.buy * recDomWt;
                     cur.sell += gl.sell * recDomWt;
@@ -4447,11 +4398,8 @@ function drawAll() {
             const aRest = askMap.get(k) || 0;
             const st = stickyMap.get(k) || { buy: 0, sell: 0, bp: 0, ap: 0, lastFormedIdx: candles.length - 1 };
             const rawD = rawDomCluster.get(k) || {
-                msBidAdd: 0, msAskAdd: 0,
-                flashBp: 0, flashAp: 0,
-                agedBp: 0, agedAp: 0,
-                agedBidExec: 0, agedAskExec: 0,
-                iceBid: 0, iceAsk: 0
+                msBidAdd: 0, msAskAdd: 0, flashBp: 0, flashAp: 0,
+                agedBp: 0, agedAp: 0, agedBidExec: 0, agedAskExec: 0, iceBid: 0, iceAsk: 0
             };
             const mag = domMagnetMap.get(k) || null;
             const wStat = domWallStatusMap.get(k) || null;
@@ -4474,8 +4422,7 @@ function drawAll() {
                 lastC.close < p - domStep * 0.65 && prevClosedC.close <= p + domStep * 0.25
                 && rawD.iceAsk >= effCellBench * 1.10 && st.buy > st.sell * 1.75
             ));
-            const absBidAlive = false;
-            const absAskAlive = false;
+            const absBidAlive = false, absAskAlive = false;
             const brkBidAlive = !bidHeldAlive && (wStat && wStat.state === 'BID_BROKEN');
             const brkAskAlive = !askCapAlive && (wStat && wStat.state === 'ASK_BROKEN');
             const reclaimBidAlive = (wStat && wStat.state === 'BID_RECLAIMED');
@@ -4491,23 +4438,16 @@ function drawAll() {
             }
         }
 
-        let maxRowVal = 1;
-        let totExecBuy = 0, totExecSell = 0;
-        let totAged10sBp = 0, totAged10sAp = 0;
-        let totAged10sBidAbs = 0, totAged10sAskAbs = 0;
-        let totFlashBp = 0, totFlashAp = 0;
-        let totMsBidAdd = 0, totMsAskAdd = 0;
+        let maxRowVal = 1, totExecBuy = 0, totExecSell = 0;
+        let totAged10sBp = 0, totAged10sAp = 0, totAged10sBidAbs = 0, totAged10sAskAbs = 0;
+        let totFlashBp = 0, totFlashAp = 0, totMsBidAdd = 0, totMsAskAdd = 0;
         let nearBidRest = 0, nearAskRest = 0;
 
         activeDomRows.forEach(r => {
-            totExecBuy += r.st.buy;
-            totExecSell += r.st.sell;
-            totAged10sBp += r.aged10sBp;
-            totAged10sAp += r.aged10sAp;
-            totFlashBp += r.msFlashBp;
-            totFlashAp += r.msFlashAp;
-            totMsBidAdd += r.rawD.msBidAdd;
-            totMsAskAdd += r.rawD.msAskAdd;
+            totExecBuy += r.st.buy; totExecSell += r.st.sell;
+            totAged10sBp += r.aged10sBp; totAged10sAp += r.aged10sAp;
+            totFlashBp += r.msFlashBp; totFlashAp += r.msFlashAp;
+            totMsBidAdd += r.rawD.msBidAdd; totMsAskAdd += r.rawD.msAskAdd;
             if (r.bidHeldAlive || r.reclaimBidAlive) totAged10sBidAbs += r.aged10sBidAbs;
             if (r.askCapAlive || r.reclaimAskAlive) totAged10sAskAbs += r.aged10sAskAbs;
             if (r.p <= liveCenterP && r.p >= liveCenterP - domStep * 8) nearBidRest += r.bRest;
@@ -4522,157 +4462,200 @@ function drawAll() {
             : ((totMsBidAdd - totFlashBp) - (totMsAskAdd - totFlashAp));
         const msSrvLabel = srvMs.dir_label || '⚪MS:NEU';
 
-        // CANDLE-OPEN CONTINUITY (No fake flip when a new candle opens!)
+        // =========================================================================
+        // PILLAR 1: TREND & VALUE MIGRATION (POC + VAH/VAL + VOLUME)
+        // =========================================================================
         const curVol = lastC.volume || 0;
         const isFreshCandle = curVol < avgFlowVol * 0.28;
-        const effVol = isFreshCandle ? (curVol + (prevClosedC.volume || 0)) : curVol;
-        const effBuyVol = isFreshCandle ? ((lastC.buy_volume || 0) + (prevClosedC.buy_volume || 0)) : (lastC.buy_volume || 0);
-        const effSellVol = isFreshCandle ? ((lastC.sell_volume || 0) + (prevClosedC.sell_volume || 0)) : (lastC.sell_volume || 0);
-        const effDelta = effBuyVol - effSellVol;
-        const effBuyPct = effVol > 0 ? Math.round((effBuyVol / effVol) * 100) : 50;
-        const effSellPct = 100 - effBuyPct;
-        const effRvol = effVol / Math.max(avgFlowVol, 0.001);
-
         const curPoc = lastC.poc != null ? lastC.poc : (lastC.high + lastC.low) * 0.5;
         const prevPoc = prevClosedC.poc != null ? prevClosedC.poc : (prevClosedC.high + prevClosedC.low) * 0.5;
         const activePoc = isFreshCandle ? prevPoc : curPoc;
+        const activeVah = (isFreshCandle ? prevClosedC.vah : lastC.vah) || lastC.high;
+        const activeVal = (isFreshCandle ? prevClosedC.val : lastC.val) || lastC.low;
+        const effRvol = (isFreshCandle ? (curVol + (prevClosedC.volume || 0)) : curVol) / Math.max(avgFlowVol, 0.001);
 
-        const effHi = isFreshCandle ? Math.max(lastC.high, prevClosedC.high) : lastC.high;
-        const effLo = isFreshCandle ? Math.min(lastC.low, prevClosedC.low) : lastC.low;
-        const effOpen = isFreshCandle ? prevClosedC.open : lastC.open;
-        const effRange = Math.max(effHi - effLo, rawStep * 0.5);
-        const effClosePos = (lastC.close - effLo) / effRange;
+        const vaWin = candles.slice(-6);
+        let pocUp = 0, pocDn = 0, vaUp = 0, vaDn = 0;
+        for (let m = 1; m < vaWin.length; m++) {
+            const pCur = vaWin[m].poc, pPrv = vaWin[m - 1].poc;
+            if (pCur != null && pPrv != null) {
+                if (pCur > pPrv + domStep * 0.15) pocUp++;
+                else if (pCur < pPrv - domStep * 0.15) pocDn++;
+            }
+            if (vaWin[m].vah != null && vaWin[m - 1].vah != null && vaWin[m].val != null && vaWin[m - 1].val != null) {
+                if (vaWin[m].vah > vaWin[m - 1].vah && vaWin[m].val >= vaWin[m - 1].val) vaUp++;
+                else if (vaWin[m].val < vaWin[m - 1].val && vaWin[m].vah <= vaWin[m - 1].vah) vaDn++;
+            }
+        }
+        let p1Score = 0;
+        if (lastC.close > activePoc + domStep * 0.20) p1Score += 10;
+        else if (lastC.close < activePoc - domStep * 0.20) p1Score -= 10;
+        if (lastC.close > activeVah) p1Score += 8;
+        else if (lastC.close < activeVal) p1Score -= 8;
+        p1Score += Math.max(-16, Math.min(16, (pocUp - pocDn) * 5 + (vaUp - vaDn) * 4));
+        const p1State = p1Score >= 12 ? 'BULL' : (p1Score <= -12 ? 'BEAR' : 'NEU');
+        const p1Txt = `POC:${pocUp}↑/${pocDn}↓ VA:${vaUp}↑/${vaDn}↓ Px:${lastC.close > activePoc ? '>POC' : '<POC'}`;
 
-        const execTot = totExecBuy + totExecSell;
-        const execBuyPct = execTot > 0 ? Math.round((totExecBuy / execTot) * 100) : 50;
-        const execSellPct = 100 - execBuyPct;
-
+        // =========================================================================
+        // PILLAR 2: FUEL CHECK (OI + 5c CVD — REAL MOVE vs FAKE COVERING/UNWIND)
+        // =========================================================================
         const oiActive = oiState.active && (Date.now() - oiState.updatedAt < 30000);
         const oiDeltaVal = oiActive ? oiState.oiDelta : 0;
         const oiMode = oiActive ? (oiState.consistency || 'FLAT') : 'STANDBY';
         const oiBuilding = oiActive && oiDeltaVal > 0 && (oiMode === 'CONSISTENT_UP' || oiMode === 'MILD_UP');
         const oiUnwinding = oiActive && oiDeltaVal < 0 && (oiMode === 'CONSISTENT_DOWN' || oiMode === 'MILD_DOWN');
-        const oiTxt = oiActive
-            ? `OI:${oiDeltaVal >= 0 ? '+' : ''}${fmt(oiDeltaVal)}(${oiBuilding ? 'Build' : (oiUnwinding ? 'Unwind' : 'Flat')})`
-            : 'OI:SYNC';
+        const oiTxt = oiActive ? `OI:${oiDeltaVal >= 0 ? '+' : ''}${fmt(oiDeltaVal)}(${oiBuilding ? 'Build' : (oiUnwinding ? 'Unwind' : 'Flat')})` : 'OI:SYNC';
 
-        const htfBias = (htfFlow && htfFlow.bias) ? htfFlow.bias : 'NEU';
-        const htfLbl = (htfFlow && htfFlow.label) ? htfFlow.label : 'HTF:SYNC';
+        const fuelWin = candles.slice(-5);
+        const cvd5c = fuelWin.reduce((s, x) => s + (x.delta || 0), 0);
+        const pxMove5c = fuelWin.length >= 2 ? (lastC.close - fuelWin[0].open) : (lastC.close - lastC.open);
 
+        let p2Score = 0;
+        let fuelVerdict = 'NEUTRAL FUEL';
+        if (pxMove5c > domStep * 0.5) {
+            if (cvd5c > 0 && !oiUnwinding) { p2Score = oiBuilding ? 24 : 14; fuelVerdict = oiBuilding ? 'REAL BUY FUEL (+OI/+CVD)' : 'TAKER BUY (+CVD)'; }
+            else if (oiUnwinding) { p2Score = -10; fuelVerdict = '⚠️ SHORT-COVERING (-OI)'; }
+            else { p2Score = 4; fuelVerdict = 'CVD DIVERGENCE'; }
+        } else if (pxMove5c < -domStep * 0.5) {
+            if (cvd5c < 0 && !oiUnwinding) { p2Score = oiBuilding ? -24 : -14; fuelVerdict = oiBuilding ? 'REAL SELL FUEL (+OI/-CVD)' : 'TAKER SELL (-CVD)'; }
+            else if (oiUnwinding) { p2Score = 10; fuelVerdict = '⚠️ LONG-UNWIND (-OI)'; }
+            else { p2Score = -4; fuelVerdict = 'CVD DIVERGENCE'; }
+        }
+        const p2State = p2Score >= 12 ? 'BULL' : (p2Score <= -12 ? 'BEAR' : 'NEU');
+
+        // =========================================================================
+        // PILLAR 3: LIVE INTENT (DOM DEPTH + >=10s BID/ASK PULLED + DISPLACEMENT)
+        // =========================================================================
+        let p3Score = 0;
+        let intentNotes = [];
+        if (aged10sPullDelta < -effCellBench * 0.18) { p3Score += 14; intentNotes.push('AskPulled(Vacuum↑)'); }
+        else if (aged10sPullDelta > effCellBench * 0.18) { p3Score -= 14; intentNotes.push('BidPulled(Vacuum↓)'); }
+        if (dispBullLevels > dispBearLevels) { p3Score += 10; intentNotes.push(`BuyDisp(${dispBullLevels})`); }
+        else if (dispBearLevels > dispBullLevels) { p3Score -= 10; intentNotes.push(`SellDisp(${dispBearLevels})`); }
+        if (nearBidRest > nearAskRest * 1.35 && nearBidRest >= effCellBench * 1.2) { p3Score += 6; intentNotes.push('BidBook↑'); }
+        else if (nearAskRest > nearBidRest * 1.35 && nearAskRest >= effCellBench * 1.2) { p3Score -= 6; intentNotes.push('AskBook↓'); }
+        const p3State = p3Score >= 10 ? 'BULL' : (p3Score <= -10 ? 'BEAR' : 'NEU');
+        const p3Txt = intentNotes.length ? intentNotes.join(' + ') : `10sPΔ:${fmt(aged10sPullDelta)} | Book Balanced`;
+
+        // =========================================================================
+        // PILLAR 4: TURN / EXIT WALLS (BID-HELD / ASK-CAP / RECLAIM / BROKEN)
+        // =========================================================================
         const nearestBidWall = activeBidWalls.filter(w => w.price <= lastC.close + domStep * 0.5).sort((a, b) => b.price - a.price)[0] || null;
         const nearestAskWall = activeAskWalls.filter(w => w.price >= lastC.close - domStep * 0.5).sort((a, b) => a.price - b.price)[0] || null;
         const freshBrkBid = brokenBidWalls.filter(w => w.age <= 2 && lastC.close < w.price - domStep * 0.3).sort((a, b) => a.age - b.age)[0] || null;
         const freshBrkAsk = brokenAskWalls.filter(w => w.age <= 2 && lastC.close > w.price + domStep * 0.3).sort((a, b) => a.age - b.age)[0] || null;
 
-        const askCapBlockingLong = nearestAskWall !== null && (nearestAskWall.price - lastC.close) <= domStep * 6.0;
-        const bidHeldBlockingShort = nearestBidWall !== null && (lastC.close - nearestBidWall.price) <= domStep * 6.0;
+        let p4Score = 0;
+        if (nearestBidWall) p4Score += Math.min(22, Math.round(nearestBidWall.x * 7));
+        if (nearestAskWall) p4Score -= Math.min(22, Math.round(nearestAskWall.x * 7));
+        if (reclaimedBidWalls.length > 0) p4Score += 14;
+        if (reclaimedAskWalls.length > 0) p4Score -= 14;
+        if (freshBrkAsk && !nearestAskWall) p4Score += 12;
+        if (freshBrkBid && !nearestBidWall) p4Score -= 12;
+        const p4State = p4Score >= 10 ? 'BULL' : (p4Score <= -10 ? 'BEAR' : 'NEU');
 
-        const activeSellKnife = (lastC.close < effOpen) && (lastC.close < activePoc - domStep * 0.20) && (effClosePos <= 0.35) && (effSellPct >= 58 || dispBearLevels > dispBullLevels) && !nearestBidWall;
-        const activeBuyRocket = (lastC.close > effOpen) && (lastC.close > activePoc + domStep * 0.20) && (effClosePos >= 0.65) && (effBuyPct >= 58 || dispBullLevels > dispBearLevels) && !nearestAskWall;
+        // =========================================================================
+        // FAKE MOVE / TRAP DETECTOR (AMBER ONLY — NEVER GREEN OR RED!)
+        // =========================================================================
+        const isBullTrap = (pxMove5c > domStep * 0.4) && (
+            (oiUnwinding && aged10sPullDelta >= 0)
+            || (nearestAskWall !== null && (nearestAskWall.price - lastC.close) <= domStep * 5.0 && p2Score <= 4)
+            || (aged10sPullDelta > effCellBench * 0.25 && !nearestBidWall)
+        );
+        const isShortTrap = (pxMove5c < -domStep * 0.4) && (
+            (oiUnwinding && aged10sPullDelta <= 0)
+            || (nearestBidWall !== null && (lastC.close - nearestBidWall.price) <= domStep * 5.0 && p2Score >= -4)
+            || (aged10sPullDelta < -effCellBench * 0.25 && !nearestAskWall)
+        );
 
-        // INDEPENDENT LONG & SHORT VALIDATORS (100% MIRROR SYMMETRICAL)
-        const longBlockers = [];
-        if (askCapBlockingLong) longBlockers.push(`ASK-CAP@${nearestAskWall.price.toFixed(dec)}(${nearestAskWall.x}x)`);
-        if (freshBrkBid && !nearestBidWall) longBlockers.push(`BID-WALL-BROKEN@${freshBrkBid.price.toFixed(dec)}`);
-        if (activeSellKnife) longBlockers.push(`LIVE-SELL-KNIFE(S:${effSellPct}%)`);
+        // =========================================================================
+        // UNIFIED 4-PILLAR HYSTERESIS TREND LOCK (ZERO 1-TICK FLIP!)
+        // =========================================================================
+        const rawUnifiedScore = Math.max(-100, Math.min(100, Math.round(p1Score + p2Score + p3Score + p4Score)));
+        const bullPillars = [p1State, p2State, p3State, p4State].filter(x => x === 'BULL').length;
+        const bearPillars = [p1State, p2State, p3State, p4State].filter(x => x === 'BEAR').length;
 
-        const longSupports = [];
-        if (nearestBidWall) longSupports.push(`BID-HELD@${nearestBidWall.price.toFixed(dec)}(${nearestBidWall.x}x)`);
-        if (reclaimedBidWalls.length > 0) longSupports.push(`STOP-HUNT-RECLAIM`);
-        if (freshBrkAsk) longSupports.push(`ASK-WALL-BROKEN@${freshBrkAsk.price.toFixed(dec)}`);
-        if (lastC.close > activePoc + domStep * 0.20) longSupports.push(`ABOVE-POC(${activePoc.toFixed(dec)})`);
-        if (dispBullLevels > dispBearLevels) longSupports.push(`BUY-DISP(${dispBullLevels})`);
-        if (aged10sPullDelta < -effCellBench * 0.18) longSupports.push(`10s-ASK-PULLED`);
-        if (effBuyPct >= 55 && effDelta > 0 && effClosePos >= 0.55) longSupports.push(`TAKER-BUY(${effBuyPct}%)`);
-        if (effSellPct >= 56 && effClosePos >= 0.58 && lastC.close >= effOpen) longSupports.push(`SELLERS-ABSORBED`);
-        if (nearBidRest > nearAskRest * 1.35 && nearBidRest >= effCellBench * 1.2) longSupports.push(`BID-BOOK-SUPPORT`);
-
-        const shortBlockers = [];
-        if (bidHeldBlockingShort) shortBlockers.push(`BID-HELD@${nearestBidWall.price.toFixed(dec)}(${nearestBidWall.x}x)`);
-        if (freshBrkAsk && !nearestAskWall) shortBlockers.push(`ASK-WALL-BROKEN@${freshBrkAsk.price.toFixed(dec)}`);
-        if (activeBuyRocket) shortBlockers.push(`LIVE-BUY-DRIVE(B:${effBuyPct}%)`);
-
-        const shortSupports = [];
-        if (nearestAskWall) shortSupports.push(`ASK-CAP@${nearestAskWall.price.toFixed(dec)}(${nearestAskWall.x}x)`);
-        if (reclaimedAskWalls.length > 0) shortSupports.push(`STOP-HUNT-REJECT`);
-        if (freshBrkBid) shortSupports.push(`BID-WALL-BROKEN@${freshBrkBid.price.toFixed(dec)}`);
-        if (lastC.close < activePoc - domStep * 0.20) shortSupports.push(`BELOW-POC(${activePoc.toFixed(dec)})`);
-        if (dispBearLevels > dispBullLevels) shortSupports.push(`SELL-DISP(${dispBearLevels})`);
-        if (aged10sPullDelta > effCellBench * 0.18) shortSupports.push(`10s-BID-PULLED`);
-        if (effSellPct >= 55 && effDelta < 0 && effClosePos <= 0.45) shortSupports.push(`TAKER-SELL(${effSellPct}%)`);
-        if (effBuyPct >= 56 && effClosePos <= 0.42 && lastC.close <= effOpen) shortSupports.push(`BUYERS-CAPPED`);
-        if (nearAskRest > nearBidRest * 1.35 && nearAskRest >= effCellBench * 1.2) shortSupports.push(`ASK-BOOK-CAP`);
-
-        let rawLongStatus = 'WAIT', rawLongReason = 'No Buy Proof Yet', rawLongCol = '#ffca28';
-        if (longBlockers.length > 0) {
-            rawLongStatus = 'TRAP'; rawLongReason = longBlockers[0]; rawLongCol = '#ff5252';
-        } else if (longSupports.length >= 2 && (lastC.close >= activePoc - domStep * 0.15 || nearestBidWall !== null)) {
-            rawLongStatus = 'VALID'; rawLongReason = longSupports.slice(0, 2).join(' + '); rawLongCol = '#00e676';
-        } else if (longSupports.length === 1) {
-            rawLongStatus = 'WAIT'; rawLongReason = `${longSupports[0]} (Need 1 More)`; rawLongCol = '#00e5ff';
+        if (!window._fourPillar || window._fourPillar.sym !== symbol || window._fourPillar.tf !== tf) {
+            window._fourPillar = { sym: symbol, tf: tf, ver: -1, smoothSc: rawUnifiedScore, trend: 'BALANCE', originPx: null };
         }
+        const FP = window._fourPillar;
+        if (FP.ver !== dataVersion) {
+            FP.ver = dataVersion;
+            FP.smoothSc = Math.round(FP.smoothSc * 0.55 + rawUnifiedScore * 0.45);
 
-        let rawShortStatus = 'WAIT', rawShortReason = 'No Sell Proof Yet', rawShortCol = '#ffca28';
-        if (shortBlockers.length > 0) {
-            rawShortStatus = 'TRAP'; rawShortReason = shortBlockers[0]; rawShortCol = '#ff5252';
-        } else if (shortSupports.length >= 2 && (lastC.close <= activePoc + domStep * 0.15 || nearestAskWall !== null)) {
-            rawShortStatus = 'VALID'; rawShortReason = shortSupports.slice(0, 2).join(' + '); rawShortCol = '#ff1744';
-        } else if (shortSupports.length === 1) {
-            rawShortStatus = 'WAIT'; rawShortReason = `${shortSupports[0]} (Need 1 More)`; rawShortCol = '#ff9100';
-        }
-
-        if (!window._valLatch || window._valLatch.sym !== symbol || window._valLatch.tf !== tf) {
-            window._valLatch = {
-                sym: symbol, tf: tf, ver: -1,
-                lSt: rawLongStatus, lRsn: rawLongReason, lCol: rawLongCol, lDrop: 0,
-                sSt: rawShortStatus, sRsn: rawShortReason, sCol: rawShortCol, sDrop: 0
-            };
-        }
-        const VL = window._valLatch;
-        if (VL.ver !== dataVersion) {
-            VL.ver = dataVersion;
-            if (rawLongStatus === 'TRAP' || rawLongStatus === 'VALID' || VL.lSt !== 'VALID') {
-                VL.lSt = rawLongStatus; VL.lRsn = rawLongReason; VL.lCol = rawLongCol; VL.lDrop = 0;
+            if (FP.trend === 'BULL') {
+                if (FP.smoothSc <= -28 && bearPillars >= 2 && !isShortTrap) {
+                    FP.trend = 'BEAR'; FP.originPx = nearestAskWall ? nearestAskWall.price : activeVah;
+                } else if (FP.smoothSc < 8) {
+                    FP.trend = 'BALANCE'; FP.originPx = null;
+                } else if (nearestBidWall && (!FP.originPx || nearestBidWall.price > FP.originPx)) {
+                    FP.originPx = nearestBidWall.price;
+                }
+            } else if (FP.trend === 'BEAR') {
+                if (FP.smoothSc >= 28 && bullPillars >= 2 && !isBullTrap) {
+                    FP.trend = 'BULL'; FP.originPx = nearestBidWall ? nearestBidWall.price : activeVal;
+                } else if (FP.smoothSc > -8) {
+                    FP.trend = 'BALANCE'; FP.originPx = null;
+                } else if (nearestAskWall && (!FP.originPx || nearestAskWall.price < FP.originPx)) {
+                    FP.originPx = nearestAskWall.price;
+                }
             } else {
-                VL.lDrop++;
-                if (VL.lDrop >= 2) { VL.lSt = rawLongStatus; VL.lRsn = rawLongReason; VL.lCol = rawLongCol; VL.lDrop = 0; }
-            }
-            if (rawShortStatus === 'TRAP' || rawShortStatus === 'VALID' || VL.sSt !== 'VALID') {
-                VL.sSt = rawShortStatus; VL.sRsn = rawShortReason; VL.sCol = rawShortCol; VL.sDrop = 0;
-            } else {
-                VL.sDrop++;
-                if (VL.sDrop >= 2) { VL.sSt = rawShortStatus; VL.sRsn = rawShortReason; VL.sCol = rawShortCol; VL.sDrop = 0; }
+                if (FP.smoothSc >= 28 && bullPillars >= 2 && !isBullTrap) {
+                    FP.trend = 'BULL'; FP.originPx = nearestBidWall ? nearestBidWall.price : activeVal;
+                } else if (FP.smoothSc <= -28 && bearPillars >= 2 && !isShortTrap) {
+                    FP.trend = 'BEAR'; FP.originPx = nearestAskWall ? nearestAskWall.price : activeVah;
+                }
             }
         }
 
-        const longIcon = VL.lSt === 'VALID' ? '✅' : (VL.lSt === 'TRAP' ? '🛑' : '⏳');
-        const shortIcon = VL.sSt === 'VALID' ? '✅' : (VL.sSt === 'TRAP' ? '🛑' : '⏳');
-        const longShortCol = VL.lSt === 'VALID' ? '#00e676' : (VL.lSt === 'TRAP' ? '#ff5252' : '#ffca28');
-        const shortDispCol = VL.sSt === 'VALID' ? '#ff1744' : (VL.sSt === 'TRAP' ? '#ff5252' : '#ffca28');
+        const htfBias = (htfFlow && htfFlow.bias) ? htfFlow.bias : 'NEU';
+        const htfLbl = (htfFlow && htfFlow.label) ? htfFlow.label : 'HTF:SYNC';
+        const scVal = FP.smoothSc;
 
-        let scalpFinalTxt = `⏳ WAIT (NO CLEAR EDGE)`;
-        let scalpFinalCol = '#ffca28';
-        let battleWinner = `⚖️ [${tf.toUpperCase()}] WAIT — LONG:${VL.lSt} | SHORT:${VL.sSt}`;
+        // STRICT COLOR ASSIGNMENT (Green=Bull Confirm, Red=Bear Confirm, Amber=Trap/Wait, Cyan/Orange=Pullback)
+        let unifiedState = 'BALANCE';
+        let scalpFinalTxt = `⚖️ BALANCE / WAIT (Score:${scVal >= 0 ? '+' : ''}${scVal} | ${p1Txt})`;
+        let scalpFinalCol = '#ffca28'; // Amber/Gold
+        let battleWinner = `⚖️ [${tf.toUpperCase()}] VALUE BALANCE — WAIT FOR 4-PILLAR BREAKOUT`;
         let bwCol = '#ffca28';
 
-        if (VL.lSt === 'VALID' && VL.sSt !== 'VALID') {
-            scalpFinalTxt = `✅ LONG VALID (${longSupports[0] || 'BUY FLOW'})`;
-            scalpFinalCol = '#00e676';
-            battleWinner = `✅ LONG VALID: ${VL.lRsn} | SHORT: ${VL.sSt}`;
-            bwCol = '#00e676';
-        } else if (VL.sSt === 'VALID' && VL.lSt !== 'VALID') {
-            scalpFinalTxt = `✅ SHORT VALID (${shortSupports[0] || 'SELL FLOW'})`;
-            scalpFinalCol = '#ff1744';
-            battleWinner = `✅ SHORT VALID: ${VL.sRsn} | LONG: ${VL.lSt}`;
-            bwCol = '#ff1744';
-        } else if (VL.lSt === 'TRAP' && VL.sSt === 'TRAP') {
-            scalpFinalTxt = `⚖️ TRAPPED BOX (BOTH SIDES BLOCKED)`;
-            scalpFinalCol = '#ffab00';
-            battleWinner = `⚖️ TWO-WAY WALL BOX: Bid@${nearestBidWall ? nearestBidWall.price.toFixed(dec) : '--'} vs Ask@${nearestAskWall ? nearestAskWall.price.toFixed(dec) : '--'}`;
+        if (isBullTrap && FP.trend !== 'BULL') {
+            unifiedState = 'BULL_TRAP';
+            scalpFinalTxt = `⚠️ BULL TRAP / FAKE PUMP (${fuelVerdict} | DO NOT LONG)`;
+            scalpFinalCol = '#ffab00'; // STRICT AMBER (NEVER GREEN!)
+            battleWinner = `⚠️ BULL TRAP DETECTED: ${fuelVerdict} | ${p3Txt} — AVOID LONG!`;
             bwCol = '#ffab00';
+        } else if (isShortTrap && FP.trend !== 'BEAR') {
+            unifiedState = 'SHORT_TRAP';
+            scalpFinalTxt = `⚠️ SHORT TRAP / FAKE DUMP (${fuelVerdict} | DO NOT SHORT)`;
+            scalpFinalCol = '#ffab00'; // STRICT AMBER (NEVER RED!)
+            battleWinner = `⚠️ SHORT TRAP DETECTED: ${fuelVerdict} | ${p3Txt} — AVOID SHORT!`;
+            bwCol = '#ffab00';
+        } else if (FP.trend === 'BULL') {
+            const isPullback = (lastC.close < activePoc || lastC.close < lastC.open);
+            unifiedState = isPullback ? 'BULL_PULLBACK' : 'BULL_CONFIRMED';
+            scalpFinalCol = isPullback ? '#00e5ff' : '#00e676'; // Cyan on pullback, Bright Green on confirm
+            scalpFinalTxt = isPullback
+                ? `📈 UPTREND PULLBACK (+${scVal} | Hold > ${FP.originPx ? FP.originPx.toFixed(dec) : activeVal.toFixed(dec)})`
+                : `🟢 BULL CONFIRMED (+${scVal} | ${bullPillars}/4 Pillars | ${fuelVerdict})`;
+            battleWinner = isPullback
+                ? `📈 UPTREND INTACT (Temp Halt) — Hold Above ${FP.originPx ? FP.originPx.toFixed(dec) : activeVal.toFixed(dec)}`
+                : `🟢 REAL UPTREND: ${p1Txt} + ${fuelVerdict} + ${p3Txt}`;
+            bwCol = scalpFinalCol;
+        } else if (FP.trend === 'BEAR') {
+            const isPullback = (lastC.close > activePoc || lastC.close > lastC.open);
+            unifiedState = isPullback ? 'BEAR_PULLBACK' : 'BEAR_CONFIRMED';
+            scalpFinalCol = isPullback ? '#ff9100' : '#ff1744'; // Orange on pullback, Bright Red on confirm
+            scalpFinalTxt = isPullback
+                ? `📉 DOWNTREND PULLBACK (${scVal} | Hold < ${FP.originPx ? FP.originPx.toFixed(dec) : activeVah.toFixed(dec)})`
+                : `🔴 SHORT CONFIRMED (${scVal} | ${bearPillars}/4 Pillars | ${fuelVerdict})`;
+            battleWinner = isPullback
+                ? `📉 DOWNTREND INTACT (Temp Halt) — Hold Below ${FP.originPx ? FP.originPx.toFixed(dec) : activeVah.toFixed(dec)}`
+                : `🔴 REAL DOWNTREND: ${p1Txt} + ${fuelVerdict} + ${p3Txt}`;
+            bwCol = scalpFinalCol;
         }
 
-        const intraFinalCol = htfBias === 'BULL' ? '#00e676' : (htfBias === 'BEAR' ? '#ff5252' : '#90a4ae');
+        const intraFinalCol = htfBias === 'BULL' ? '#00e676' : (htfBias === 'BEAR' ? '#ff1744' : '#ffca28');
         const intraFinalTxt = `${htfLbl} | ${oiTxt}`;
 
         const vBox = document.getElementById('masterVerdictBox');
@@ -4683,12 +4666,9 @@ function drawAll() {
             vTitle.style.overflow = 'hidden';
             vTitle.style.textOverflow = 'ellipsis';
             vBox.style.borderColor = scalpFinalCol;
-            vBox.style.background = (VL.lSt === 'VALID' && VL.sSt !== 'VALID') ? 'rgba(0, 200, 83, 0.14)' : ((VL.sSt === 'VALID' && VL.lSt !== 'VALID') ? 'rgba(255, 23, 68, 0.14)' : 'rgba(20, 25, 38, 0.92)');
-            vTitle.innerHTML = `<span style="color:${longShortCol};font-weight:bold;">${longIcon} LONG: ${VL.lSt} (${VL.lRsn})</span><span style="color:#546e7a;margin:0 8px;">|</span><span style="color:${shortDispCol};font-weight:bold;">${shortIcon} SHORT: ${VL.sSt} (${VL.sRsn})</span><span style="color:#546e7a;margin:0 8px;">|</span><span style="color:${intraFinalCol};font-weight:bold;">${oiTxt}</span>`;
-            if (vReasons) {
-                vReasons.style.display = 'none';
-                vReasons.innerText = '';
-            }
+            vBox.style.background = unifiedState === 'BULL_CONFIRMED' ? 'rgba(0, 230, 118, 0.14)' : (unifiedState === 'BEAR_CONFIRMED' ? 'rgba(255, 23, 68, 0.14)' : 'rgba(20, 25, 38, 0.92)');
+            vTitle.innerHTML = `<span style="color:${scalpFinalCol};font-weight:bold;">⚡ [${tf.toUpperCase()}]: ${scalpFinalTxt}</span><span style="color:#546e7a;margin:0 8px;">|</span><span style="color:${intraFinalCol};font-weight:bold;">${intraFinalTxt}</span>`;
+            if (vReasons) { vReasons.style.display = 'none'; vReasons.innerText = ''; }
         }
 
         const allMags = nakedPocs.map(n => ({ p: n.price, lbl: `nPOC:${n.price.toFixed(dec)}` }))
@@ -4697,30 +4677,26 @@ function drawAll() {
         const magBelow = allMags.filter(m => m.p < lastC.close).sort((a, b) => b.p - a.p)[0] || null;
 
         const scalpMeterList = [
-            { name: '1. LONG Decision Gate (Real-Time)', state: VL.lSt === 'VALID' ? 'BULL' : (VL.lSt === 'TRAP' ? 'BEAR' : 'NEU'), val: `${VL.lSt}: ${VL.lRsn}` },
-            { name: '2. SHORT Decision Gate (Real-Time)', state: VL.sSt === 'VALID' ? 'BEAR' : (VL.sSt === 'TRAP' ? 'BULL' : 'NEU'), val: `${VL.sSt}: ${VL.sRsn}` },
-            { name: '3. Active Floor (BID-HELD Support)', state: nearestBidWall ? 'BULL' : 'NEU', val: nearestBidWall ? `${nearestBidWall.price.toFixed(dec)} (${nearestBidWall.x}x | ${nearestBidWall.pct}%)` : 'None' },
-            { name: '4. Active Ceiling (ASK-CAP Resist)', state: nearestAskWall ? 'BEAR' : 'NEU', val: nearestAskWall ? `${nearestAskWall.price.toFixed(dec)} (${nearestAskWall.x}x | ${nearestAskWall.pct}%)` : 'None' },
-            { name: '5. Fresh Broken Walls (Liquidation)', state: freshBrkAsk && !freshBrkBid ? 'BULL' : (freshBrkBid && !freshBrkAsk ? 'BEAR' : 'NEU'), val: `BrkBid:${freshBrkBid ? freshBrkBid.price.toFixed(dec) : '--'} | BrkAsk:${freshBrkAsk ? freshBrkAsk.price.toFixed(dec) : '--'}` },
-            { name: '6. Live Taker Flow (Candle-Open Safe)', state: effBuyPct >= 55 ? 'BULL' : (effSellPct >= 55 ? 'BEAR' : 'NEU'), val: `Buy:${effBuyPct}% vs Sell:${effSellPct}% | Δ:${effDelta >= 0 ? '+' : ''}${fmt(effDelta)} | RVOL:${effRvol.toFixed(1)}x` },
-            { name: '7. Price vs Active POC', state: lastC.close > activePoc + domStep * 0.20 ? 'BULL' : (lastC.close < activePoc - domStep * 0.20 ? 'BEAR' : 'NEU'), val: `Px:${lastC.close.toFixed(dec)} vs POC:${activePoc.toFixed(dec)}` },
-            { name: '8. Verified 10s Wall Pulls & Disp', state: (dispBullLevels > dispBearLevels || aged10sPullDelta < -effCellBench * 0.18) ? 'BULL' : ((dispBearLevels > dispBullLevels || aged10sPullDelta > effCellBench * 0.18) ? 'BEAR' : 'NEU'), val: `⚡Disp:${dispBullLevels}B/${dispBearLevels}S | 10sPΔ:${aged10sPullDelta >= 0 ? '+' : ''}${fmt(aged10sPullDelta)}` }
+            { name: '1. [Pillar 1] Trend & Value (POC + VAH/VAL)', state: p1State, val: `${p1Txt} (${p1Score >= 0 ? '+' : ''}${p1Score}pt)` },
+            { name: '2. [Pillar 2] Fuel Check (OI + 5c CVD)', state: p2State, val: `${fuelVerdict} | CVD5c:${fmt(cvd5c)} (${p2Score >= 0 ? '+' : ''}${p2Score}pt)` },
+            { name: '3. [Pillar 3] Live Intent (DOM + 10sPΔ + Disp)', state: p3State, val: `${p3Txt} (${p3Score >= 0 ? '+' : ''}${p3Score}pt)` },
+            { name: '4. [Pillar 4] Turn/Exit Walls (BID-HELD / ASK-CAP)', state: p4State, val: `Bid:${nearestBidWall ? nearestBidWall.price.toFixed(dec) : '--'} | Ask:${nearestAskWall ? nearestAskWall.price.toFixed(dec) : '--'} (${p4Score >= 0 ? '+' : ''}${p4Score}pt)` },
+            { name: '5. Fake Move / Trap Radar (Amber = Warning)', state: 'NEU', val: isBullTrap ? '⚠️ BULL TRAP (NO LONG)' : (isShortTrap ? '⚠️ SHORT TRAP (NO SHORT)' : '✅ NO TRAP') },
+            { name: '6. Locked Trend & Origin Invalidation', state: FP.trend === 'BULL' ? 'BULL' : (FP.trend === 'BEAR' ? 'BEAR' : 'NEU'), val: `${FP.trend} | Inval:${FP.originPx ? FP.originPx.toFixed(dec) : '--'} | Smooth:${scVal}` }
         ];
 
         const intraMeterList = [
-            { name: '1. Live Open Interest Fuel', state: 'NEU', val: oiTxt },
-            { name: '2. HTF Context (Info Only — Non-Blocking)', state: htfBias === 'BULL' ? 'BULL' : (htfBias === 'BEAR' ? 'BEAR' : 'NEU'), val: `${htfLbl} (Score:${htfFlow.score || 0})` },
-            { name: '3. Resting Book (8-Step Near Price)', state: nearBidRest > nearAskRest * 1.35 ? 'BULL' : (nearAskRest > nearBidRest * 1.35 ? 'BEAR' : 'NEU'), val: `Bids:${fmt(nearBidRest)} vs Asks:${fmt(nearAskRest)}` },
-            { name: '4. Nearest Target Above (Long TP)', state: 'NEU', val: magAbove ? magAbove.lbl : 'None' },
-            { name: '5. Nearest Target Below (Short TP)', state: 'NEU', val: magBelow ? magBelow.lbl : 'None' },
-            { name: '6. Day High / Low Reference', state: 'NEU', val: `CDH:${dayLevels.cdh ? dayLevels.cdh.toFixed(dec) : '--'} | CDL:${dayLevels.cdl ? dayLevels.cdl.toFixed(dec) : '--'}` },
-            { name: '7. Session CVD & 3c Exec', state: execBuyPct >= 55 ? 'BULL' : (execSellPct >= 55 ? 'BEAR' : 'NEU'), val: `3c B:${execBuyPct}%/S:${execSellPct}% | CVD:${macroInfo ? fmt(macroInfo.totalCvd) : 0}` },
-            { name: '8. Swing SMT Radar (Info)', state: smtState.bias === 1 ? 'BULL' : (smtState.bias === -1 ? 'BEAR' : 'NEU'), val: smtState.text }
+            { name: '1. HTF Context (Non-Blocking)', state: htfBias === 'BULL' ? 'BULL' : (htfBias === 'BEAR' ? 'BEAR' : 'NEU'), val: `${htfLbl} (Score:${htfFlow.score || 0})` },
+            { name: '2. Live Open Interest', state: 'NEU', val: oiTxt },
+            { name: '3. Active Value Area (VAH / POC / VAL)', state: p1State, val: `${activeVah.toFixed(dec)} / ${activePoc.toFixed(dec)} / ${activeVal.toFixed(dec)}` },
+            { name: '4. Nearest Target Magnets (TP)', state: 'NEU', val: `Up:${magAbove ? magAbove.lbl : '--'} | Dn:${magBelow ? magBelow.lbl : '--'}` },
+            { name: '5. Session CVD & Live RVOL', state: (macroInfo && macroInfo.totalCvd > 0) ? 'BULL' : ((macroInfo && macroInfo.totalCvd < 0) ? 'BEAR' : 'NEU'), val: `CVD:${macroInfo ? fmt(macroInfo.totalCvd) : 0} | RVOL:${effRvol.toFixed(1)}x` },
+            { name: '6. Persistent Swing SMT (30c)', state: smtState.bias === 1 ? 'BULL' : (smtState.bias === -1 ? 'BEAR' : 'NEU'), val: smtState.text }
         ];
 
-        const sBullCnt = longSupports.length;
-        const sBearCnt = shortSupports.length;
-        const sNeuCnt = longBlockers.length + shortBlockers.length;
+        const sBullCnt = scalpMeterList.filter(x => x.state === 'BULL').length;
+        const sBearCnt = scalpMeterList.filter(x => x.state === 'BEAR').length;
+        const sNeuCnt = scalpMeterList.filter(x => x.state === 'NEU').length;
         const iBullCnt = intraMeterList.filter(x => x.state === 'BULL').length;
         const iBearCnt = intraMeterList.filter(x => x.state === 'BEAR').length;
         const iNeuCnt = intraMeterList.filter(x => x.state === 'NEU').length;
@@ -4729,7 +4705,7 @@ function drawAll() {
             const renderRows = list => list.map(item => {
                 const badge = item.state === 'BULL'
                     ? '<span style="color:#00e676;font-weight:bold;">🟢 BULL</span>'
-                    : (item.state === 'BEAR' ? '<span style="color:#ff5252;font-weight:bold;">🔴 BEAR</span>' : '<span style="color:#ffca28;">⚪ INFO</span>');
+                    : (item.state === 'BEAR' ? '<span style="color:#ff1744;font-weight:bold;">🔴 BEAR</span>' : '<span style="color:#ffca28;">🟡 INFO/WAIT</span>');
                 return `<div style="display:flex;justify-content:space-between;border-bottom:1px solid #1e2638;padding:4px 0;font-size:11px;">
                     <span>${item.name}</span>
                     <span><code style="color:#90a4ae;margin-right:6px;">${item.val}</code>${badge}</span>
@@ -4738,20 +4714,19 @@ function drawAll() {
 
             document.getElementById('meterModalBody').innerHTML = `
                 <div class="rule-sec" style="grid-column: 1 / -1; border-color:${scalpFinalCol}; background:#0e1422;">
-                    <h4 style="color:${scalpFinalCol};">🎯 REAL-TIME TRADE DECISION VALIDATOR (ZERO PAST-CANDLE BLOCKER)</h4>
+                    <h4 style="color:${scalpFinalCol};">🏛️ 4-PILLAR UNIFIED ORDERFLOW VERDICT (ZERO TICK-FLIP)</h4>
                     <div style="display:flex; flex-wrap:wrap; gap:14px; font-size:11.5px; line-height:1.6;">
-                        <span><b>LONG Gate:</b> <code style="color:${longShortCol};">${longIcon} ${VL.lSt} (${VL.lRsn})</code></span>
-                        <span><b>SHORT Gate:</b> <code style="color:${shortDispCol};">${shortIcon} ${VL.sSt} (${VL.sRsn})</code></span>
-                        <span><b>OI:</b> <code style="color:#69f0ae;">${oiTxt}</code></span>
+                        <span><b>Decision:</b> <code style="color:${scalpFinalCol};">${scalpFinalTxt}</code></span>
                         <span><b>HTF:</b> <code style="color:${intraFinalCol};">${htfLbl}</code></span>
+                        <span><b>OI:</b> <code style="color:#69f0ae;">${oiTxt}</code></span>
                     </div>
                 </div>
                 <div class="rule-sec" style="border-color:${scalpFinalCol};">
-                    <h4 style="color:${scalpFinalCol};">⚡ [${tf.toUpperCase()}] LIVE ORDERFLOW VALIDATION</h4>
+                    <h4 style="color:${scalpFinalCol};">⚡ [${tf.toUpperCase()}] 4-PILLAR CORE BREAKDOWN</h4>
                     ${renderRows(scalpMeterList)}
                 </div>
                 <div class="rule-sec" style="border-color:${intraFinalCol};">
-                    <h4 style="color:${intraFinalCol};">🌊 CONTEXT, OI & MAGNET TARGETS</h4>
+                    <h4 style="color:${intraFinalCol};">🌊 CONTEXT, VALUE AREA &amp; MAGNETS</h4>
                     ${renderRows(intraMeterList)}
                 </div>
             `;
@@ -4761,53 +4736,26 @@ function drawAll() {
             symbol: symbol,
             timeframe: tf,
             live_price: lastC.close,
-            long_validator: {
-                status: VL.lSt,
-                summary_reason: VL.lRsn,
-                blockers_danger: longBlockers,
-                supporting_proofs: longSupports,
-                suggested_sl_wall: nearestBidWall ? nearestBidWall.price : null,
-                nearest_tp_magnet: magAbove ? magAbove.lbl : null
-            },
-            short_validator: {
-                status: VL.sSt,
-                summary_reason: VL.sRsn,
-                blockers_danger: shortBlockers,
-                supporting_proofs: shortSupports,
-                suggested_sl_wall: nearestAskWall ? nearestAskWall.price : null,
-                nearest_tp_magnet: magBelow ? magBelow.lbl : null
-            },
-            active_walls: {
-                nearest_bid_held_support: nearestBidWall,
-                nearest_ask_cap_resistance: nearestAskWall,
-                fresh_broken_bid_wall: freshBrkBid,
-                fresh_broken_ask_wall: freshBrkAsk,
-                reclaimed_bid_walls: reclaimedBidWalls.slice(-2),
-                reclaimed_ask_walls: reclaimedAskWalls.slice(-2)
-            },
-            live_orderflow: {
-                active_poc: activePoc,
-                effective_buy_pct: effBuyPct,
-                effective_sell_pct: effSellPct,
-                effective_delta: Math.round(effDelta),
-                effective_rvol: Number(effRvol.toFixed(2)),
-                displacement_bull_2c: dispBullLevels,
-                displacement_bear_2c: dispBearLevels,
-                verified_10s_pull_delta: Math.round(aged10sPullDelta),
-                resting_book_8step: { bids: Math.round(nearBidRest), asks: Math.round(nearAskRest) },
-                session_cvd: macroInfo ? Math.round(macroInfo.totalCvd) : 0
+            unified_state: unifiedState,
+            unified_verdict: scalpFinalTxt,
+            unified_smooth_score: scVal,
+            locked_trend: { direction: FP.trend, origin_invalidation: FP.originPx },
+            fake_move_alerts: { bull_trap_fake_pump: isBullTrap, short_trap_fake_dump: isShortTrap },
+            pillars: {
+                p1_value_trend: { state: p1State, score: p1Score, detail: p1Txt, vah: activeVah, poc: activePoc, val: activeVal },
+                p2_fuel_oi_cvd: { state: p2State, score: p2Score, verdict: fuelVerdict, cvd_5c: Math.round(cvd5c), oi_label: oiTxt },
+                p3_live_intent: { state: p3State, score: p3Score, detail: p3Txt, pull_10s_delta: Math.round(aged10sPullDelta), disp_bull: dispBullLevels, disp_bear: dispBearLevels, book_bids: Math.round(nearBidRest), book_asks: Math.round(nearAskRest) },
+                p4_turn_walls: { state: p4State, score: p4Score, bid_held: nearestBidWall, ask_cap: nearestAskWall, broken_bid: freshBrkBid, broken_ask: freshBrkAsk }
             },
             recent_8_candles: candles.slice(-8).map(x => ({
                 t: new Date(x.start).toTimeString().slice(0, 5),
                 o: x.open, h: x.high, l: x.low, c: x.close,
-                vol: Math.round(x.volume || 0),
-                rvol: Number(((x.volume || 0) / avgFlowVol).toFixed(2)),
-                delta: Math.round(x.delta || 0),
-                poc: x.poc
+                vol: Math.round(x.volume || 0), rvol: Number(((x.volume || 0) / avgFlowVol).toFixed(2)),
+                delta: Math.round(x.delta || 0), poc: x.poc
             })),
-            open_interest: { active: oiActive, oi_delta: oiActive ? Math.round(oiDeltaVal * 100) / 100 : null, label: oiTxt },
             htf_context: htfFlow,
-            reference_levels: { cdh: dayLevels.cdh, cdl: dayLevels.cdl, pdh: dayLevels.pdh, pdl: dayLevels.pdl, mag_above: magAbove ? magAbove.lbl : null, mag_below: magBelow ? magBelow.lbl : null }
+            swing_smt: smtState.text,
+            targets: { mag_above: magAbove ? magAbove.lbl : null, mag_below: magBelow ? magBelow.lbl : null, cdh: dayLevels.cdh, cdl: dayLevels.cdl }
         };
 
         if (!showDOM || domW <= 0) return;
@@ -5532,13 +5480,14 @@ def api_ai_mentor():
     live_news = fetch_live_crypto_news(symbol)
     news_block = "\n".join(live_news[:3]) if live_news else "No major breaking news."
 
-    lv = engine_data.get("long_validator", {})
-    sv = engine_data.get("short_validator", {})
-    walls = engine_data.get("active_walls", {})
-    flow = engine_data.get("live_orderflow", {})
-    oi = engine_data.get("open_interest", {})
+    u_state = engine_data.get("unified_state", "BALANCE")
+    u_verdict = engine_data.get("unified_verdict", "WAIT")
+    u_score = engine_data.get("unified_smooth_score", 0)
+    lt = engine_data.get("locked_trend", {})
+    fakes = engine_data.get("fake_move_alerts", {})
+    pillars = engine_data.get("pillars", {})
     htf = engine_data.get("htf_context", {})
-    refs = engine_data.get("reference_levels", {})
+    targets = engine_data.get("targets", {})
     recent_8 = engine_data.get("recent_8_candles", [])
 
     candle_lines = "\n".join(
@@ -5547,23 +5496,25 @@ def api_ai_mentor():
     ) or "  No candles."
 
     context_block = f"""
-BHASHA NIYAM: 100% seedhi, saaf देसी HINGLISH (Roman Hindi) me jawab de.
+BHASHA NIYAM: 100% saaf देसी HINGLISH (Roman Hindi) me jawab de.
 
-REAL-TIME VALIDATOR RULES (STRICT ALIGNMENT WITH SCREEN):
-1. Purane trend ke naam par trader ka sahi live setup KABHI block mat kar! Sirf LIVE orderflow aur ACTIVE walls dekh kar faisla de.
-2. Agar `long_validator.status` = VALID hai, toh trader ko saaf bol ki LONG ke liye rasta saaf hai aur live orderflow support kar raha hai (supporting proofs aur SL/TP bata).
-3. Agar `long_validator.status` = TRAP hai, toh turant trader ko bacha — exact blocker (`ASK-CAP`, `BID-WALL-BROKEN`, ya `LIVE-SELL-KNIFE`) bata kar rok de!
-4. Exact yahi rule `short_validator` ke liye lagana hai (100% symmetrical).
-5. Agar dono `WAIT` hain, toh zabardasti Buy/Sell mat bol — seedha bol ki abhi live proof pura nahi hua, kis 1 event/price par confirm hoga wo bata.
+4-PILLAR UNIFIED ORDERFLOW RULES (STRICT ALIGNMENT WITH SCREEN):
+1. Screen par jo `unified_state` hai wahi sach hai — apna alag signal mat bana!
+2. Agar `bull_trap_fake_pump` TRUE hai, toh trader ko saaf warn kar: "⚠️ BULL TRAP / FAKE PUMP — LONG MAT LE" aur bata ki OI unwind / Bid Pull / Ask-Cap ki wajah se ye fake hai.
+3. Agar `short_trap_fake_dump` TRUE hai, toh trader ko saaf warn kar: "⚠️ SHORT TRAP / FAKE DUMP — SHORT MAT LE".
+4. Agar `unified_state` = BULL_CONFIRMED ya BULL_PULLBACK hai, toh Uptrend hold karne ya pullback par Long ka plan de (Invalidation: `origin_invalidation`). Exact mirror BEAR_CONFIRMED / BEAR_PULLBACK ke liye.
+5. Agar `unified_state` = BALANCE hai, toh zabardasti trade mat bol — seedha "⚖️ WAIT / BALANCE" bol.
 
-LIVE REAL-TIME VALIDATOR DATA ({symbol} | {timeframe} | Live Px: {engine_data.get('live_price')}):
-- LONG GATE: {lv.get('status')} -> {lv.get('summary_reason')} | Blockers={json.dumps(lv.get('blockers_danger', []))} | Proofs={json.dumps(lv.get('supporting_proofs', []))} | SL Wall={lv.get('suggested_sl_wall')} | TP={lv.get('nearest_tp_magnet')}
-- SHORT GATE: {sv.get('status')} -> {sv.get('summary_reason')} | Blockers={json.dumps(sv.get('blockers_danger', []))} | Proofs={json.dumps(sv.get('supporting_proofs', []))} | SL Wall={sv.get('suggested_sl_wall')} | TP={sv.get('nearest_tp_magnet')}
-- ACTIVE WALLS: {json.dumps(walls)}
-- LIVE ORDERFLOW: {json.dumps(flow)}
-- OPEN INTEREST: {json.dumps(oi)}
-- HTF INFO (Non-Blocking): {json.dumps(htf)}
-- REF LEVELS: {json.dumps(refs)}
+LIVE 4-PILLAR ENGINE DATA ({symbol} | {timeframe} | Live Px: {engine_data.get('live_price')}):
+- Unified Verdict: {u_state} -> {u_verdict} (Smooth Score: {u_score})
+- Locked Trend & Origin SL: {json.dumps(lt)}
+- Fake Move Alerts: {json.dumps(fakes)}
+- Pillar 1 (Value/POC/VA): {json.dumps(pillars.get('p1_value_trend', {}))}
+- Pillar 2 (Fuel OI/CVD): {json.dumps(pillars.get('p2_fuel_oi_cvd', {}))}
+- Pillar 3 (Intent DOM/10sP): {json.dumps(pillars.get('p3_live_intent', {}))}
+- Pillar 4 (Turn/Exit Walls): {json.dumps(pillars.get('p4_turn_walls', {}))}
+- HTF Context: {json.dumps(htf)} | Swing SMT: {engine_data.get('swing_smt')}
+- Targets & Ref Levels: {json.dumps(targets)}
 
 LAST 8 CANDLES RAW TABLE (Oldest -> Live):
 {candle_lines}
@@ -5573,15 +5524,15 @@ LIVE NEWS:
 
     q_low = question.lower()
     if "main long trade dekh raha hu" in q_low:
-        task = "Trader abhi LONG entry lene wala hai. 4 chhote, direct Hinglish points me bata: (1) Verdict: ✅ LONG VALID (Enter) / 🛑 LONG TRAP (Bach Ja, Mat Le) / ⏳ WAIT, (2) Live Orderflow Proofs jo LONG ke sath hain, (3) Koi real Blocker/Danger (overhead ASK-CAP, broken Bid wall, live selling) hai ya rasta saaf hai?, (4) Exact SL (Bid wall ke piche) aur Target Magnet."
+        task = "Trader LONG dekh raha hai. 4 chhote Hinglish points me 4-Pillar audit de: (1) Verdict: 🟢 LONG CONFIRMED / ⚠️ BULL TRAP (MAT LE) / ⚖️ WAIT, (2) 4 Pillars (Value POC/VA, Fuel OI/CVD, Intent 10sP/DOM, Walls) kya bol rahe hain?, (3) Koi khatra hai kya?, (4) Exact Origin SL aur Magnet TP."
     elif "main short trade dekh raha hu" in q_low:
-        task = "Trader abhi SHORT entry lene wala hai. 4 chhote, direct Hinglish points me bata: (1) Verdict: ✅ SHORT VALID (Enter) / 🛑 SHORT TRAP (Bach Ja, Mat Le) / ⏳ WAIT, (2) Live Orderflow Proofs jo SHORT ke sath hain, (3) Koi real Blocker/Danger (niche BID-HELD, broken Ask wall, live buying) hai ya rasta saaf hai?, (4) Exact SL (Ask wall ke piche) aur Target Magnet."
+        task = "Trader SHORT dekh raha hai. 4 chhote Hinglish points me 4-Pillar audit de: (1) Verdict: 🔴 SHORT CONFIRMED / ⚠️ SHORT TRAP (MAT LE) / ⚖️ WAIT, (2) 4 Pillars (Value POC/VA, Fuel OI/CVD, Intent 10sP/DOM, Walls) kya bol rahe hain?, (3) Koi khatra hai kya?, (4) Exact Origin SL aur Magnet TP."
     elif (not q_low) or ("abhi live sa engine data ke hisab se" in q_low):
-        task = "4 chhote, crystal-clear Hinglish points me bata: (1) Live Decision: LONG Gate aur SHORT Gate ka exact status (kaun sa VALID hai aur kaun sa TRAP), (2) Active BID-HELD / ASK-CAP walls aur live taker flow ka sach, (3) OI + HTF context, (4) Exact Action Plan (Entry, SL, TP ya Wait level)."
+        task = "4 chhote, solid Hinglish points me poora 4-Pillar audit de: (1) Final Verdict (Real Trend hai, Fake Trap hai ya Balance/Wait?), (2) Pillar-by-Pillar solid reason (POC/VA + OI/CVD + 10sP/DOM + Walls), (3) HTF & Swing SMT context, (4) Exact Action Plan (Entry, Origin SL, Magnet TP)."
     else:
-        task = f'Trader ka sawal: "{question}". Seedha is sawal ka 100% Hinglish me LONG/SHORT Validator, active walls, live orderflow, OI aur last 8 candles ke base par saaf jawab de.'
+        task = f'Trader ka sawal: "{question}". Seedha is sawal ka 100% Hinglish me 4-Pillar Orderflow data (POC/VA, OI/CVD, DOM/10sP, Walls) aur last 8 candles ke base par saaf jawab de.'
 
-    prompt = f"""Tu ek sharp Real-Time Orderflow Risk Validator hai jo trader ke sahi setup ko confirm karta hai aur galat/trap entry se turant bachata hai.
+    prompt = f"""Tu ek sharp Institutional 4-Pillar Orderflow Auditor hai jo saare orderflow parameters mila kar ek solid, non-confusing faisla deta hai.
 {context_block}
 
 TASK:
@@ -5676,7 +5627,7 @@ TASK:
             return jsonify({"status": "error", "message": f"Gemini fail hua ({last_err}). 30 sec ruk kar try kar."}), 500
 
         news_header = "📰 === LIVE CRYPTO NEWS ===\n" + "\n".join(f"• {h}" for h in live_news[:3])
-        final_output = f"{news_header}\n\n" + "="*55 + f"\n\n🎯 === REAL-TIME TRADE VALIDATOR ({used_model}) ===\n{reply_text}"
+        final_output = f"{news_header}\n\n" + "="*55 + f"\n\n🏛️ === 4-PILLAR ORDERFLOW AUDITOR ({used_model}) ===\n{reply_text}"
         return jsonify({"status": "ok", "reply": final_output})
 
     except Exception as e:
