@@ -2936,7 +2936,7 @@ async function fetchClientOI() {
     if (document.hidden) return;
     const reqSym = symbol;
     try {
-        const res = await fetch(`https://fapi.binance.com/fapi/v1/openInterest?symbol=${reqSym}`);
+        const res = await fetch(`/api/oi?symbol=${reqSym}`);
         if (!res.ok) return;
         const d = await res.json();
         if (reqSym !== symbol || !d || d.openInterest === undefined) return;
@@ -5241,6 +5241,49 @@ def api_snapshot():
             "timeframe": timeframe,
             "current_candle": finalize_candle(current) if current else None,
         })
+
+_oi_proxy_cache = {}
+
+@app.route("/api/oi")
+def api_oi():
+    symbol = request.args.get("symbol", "BTCUSDT").upper()
+    if symbol not in SYMBOLS:
+        return jsonify({"error": "Invalid symbol"}), 400
+
+    now_t = time.time()
+    cached = _oi_proxy_cache.get(symbol)
+    if cached and (now_t - cached["ts"] < 5.0):
+        return jsonify(cached["data"])
+
+    # 1. Primary: Binance Futures OI
+    for host in ("fapi.binance.com", "fapi1.binance.com"):
+        try:
+            r = requests.get(f"https://{host}/fapi/v1/openInterest?symbol={symbol}", timeout=3.5)
+            if r.status_code == 200:
+                d = r.json()
+                if "openInterest" in d:
+                    out = {"symbol": symbol, "openInterest": d["openInterest"], "src": "binance"}
+                    _oi_proxy_cache[symbol] = {"ts": now_t, "data": out}
+                    return jsonify(out)
+        except Exception:
+            pass
+
+    # 2. Fallback: Bybit Linear OI (if Render region gets Binance 451 geo-block)
+    try:
+        r2 = requests.get(
+            f"https://api.bybit.com/v5/market/open-interest?category=linear&symbol={symbol}&intervalTime=5min&limit=1",
+            timeout=3.5,
+        )
+        if r2.status_code == 200:
+            lst = r2.json().get("result", {}).get("list") or []
+            if lst and lst[0].get("openInterest"):
+                out = {"symbol": symbol, "openInterest": lst[0]["openInterest"], "src": "bybit"}
+                _oi_proxy_cache[symbol] = {"ts": now_t, "data": out}
+                return jsonify(out)
+    except Exception:
+        pass
+
+    return jsonify({"error": "OI unavailable"}), 502
 
 
 @app.route("/api/orderbook")
