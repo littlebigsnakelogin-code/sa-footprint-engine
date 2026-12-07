@@ -5255,31 +5255,57 @@ def api_oi():
     if cached and (now_t - cached["ts"] < 5.0):
         return jsonify(cached["data"])
 
-    # 1. Primary: Binance Futures OI
-    for host in ("fapi.binance.com", "fapi1.binance.com"):
-        try:
-            r = requests.get(f"https://{host}/fapi/v1/openInterest?symbol={symbol}", timeout=3.5)
-            if r.status_code == 200:
-                d = r.json()
-                if "openInterest" in d:
-                    out = {"symbol": symbol, "openInterest": d["openInterest"], "src": "binance"}
-                    _oi_proxy_cache[symbol] = {"ts": now_t, "data": out}
-                    return jsonify(out)
-        except Exception:
-            pass
+    coin = symbol.replace("USDT", "")
 
-    # 2. Fallback: Bybit Linear OI (if Render region gets Binance 451 geo-block)
+    # 1. OKX Perpetual (Fast & works on US Render servers)
+    try:
+        r = requests.get(
+            f"https://www.okx.com/api/v5/public/open-interest?instType=SWAP&instId={coin}-USDT-SWAP",
+            timeout=3.5,
+        )
+        if r.status_code == 200:
+            arr = r.json().get("data") or []
+            if arr and arr[0].get("oiCcy"):
+                out = {"symbol": symbol, "openInterest": arr[0]["oiCcy"], "src": "okx"}
+                _oi_proxy_cache[symbol] = {"ts": now_t, "data": out}
+                return jsonify(out)
+    except Exception:
+        pass
+
+    # 2. Bitget Futures Fallback
     try:
         r2 = requests.get(
-            f"https://api.bybit.com/v5/market/open-interest?category=linear&symbol={symbol}&intervalTime=5min&limit=1",
+            f"https://api.bitget.com/api/v2/mix/market/open-interest?symbol={symbol}&productType=USDT-FUTURES",
             timeout=3.5,
         )
         if r2.status_code == 200:
-            lst = r2.json().get("result", {}).get("list") or []
-            if lst and lst[0].get("openInterest"):
-                out = {"symbol": symbol, "openInterest": lst[0]["openInterest"], "src": "bybit"}
+            lst = r2.json().get("data", {}).get("openInterestList") or []
+            if lst and lst[0].get("size"):
+                out = {"symbol": symbol, "openInterest": lst[0]["size"], "src": "bitget"}
                 _oi_proxy_cache[symbol] = {"ts": now_t, "data": out}
                 return jsonify(out)
+    except Exception:
+        pass
+
+    # 3. Hyperliquid Fallback (Zero Geo-Block on US Render)
+    try:
+        r3 = requests.post(
+            "https://api.hyperliquid.xyz/info",
+            json={"type": "metaAndAssetCtxs"},
+            timeout=3.5,
+        )
+        if r3.status_code == 200:
+            res = r3.json()
+            if isinstance(res, list) and len(res) >= 2:
+                universe = res[0].get("universe", [])
+                ctxs = res[1]
+                for idx, u in enumerate(universe):
+                    if u.get("name") == coin and idx < len(ctxs):
+                        oi_val = ctxs[idx].get("openInterest")
+                        if oi_val:
+                            out = {"symbol": symbol, "openInterest": str(oi_val), "src": "hyperliquid"}
+                            _oi_proxy_cache[symbol] = {"ts": now_t, "data": out}
+                            return jsonify(out)
     except Exception:
         pass
 
