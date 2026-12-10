@@ -5704,9 +5704,13 @@ RECENT RSS HEADLINES:
         used_model = ""
         last_err = "Unknown error"
 
+        # Sirf news/event wale sawal par Google Search try karega; 429/400 aaye toh turant Live RSS par fallback!
+        need_web_search = any(w in q_low for w in ("news", "event", "cpi", "fomc", "fed", "etf", "update", "khabar", "aaj"))
+        search_modes = (True, False) if need_web_search else (False,)
+
         for model_path in available_models[:4]:
             url = f"https://generativelanguage.googleapis.com/v1beta/{model_path}:generateContent"
-            for use_search in (True, False):
+            for use_search in search_modes:
                 try:
                     payload = {
                         "contents": [{"parts": [{"text": prompt}]}],
@@ -5734,7 +5738,8 @@ RECENT RSS HEADLINES:
                         except Exception:
                             err_msg = resp.text[:140]
                         last_err = f"{model_path} -> HTTP {resp.status_code}: {err_msg}"
-                        if resp.status_code != 400:
+                        # 400 ya 429 par bina search ke retry karega; baaki errors par agle model par jayega
+                        if resp.status_code not in (400, 429):
                             break
                 except Exception as ex:
                     last_err = f"{model_path} -> {str(ex)[:120]}"
