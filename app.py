@@ -5495,51 +5495,65 @@ def api_scan():
     })
 
 
-_news_cache = {"time": 0, "data": []}
+_news_cache = {"time": 0, "data": [], "events": []}
 
 def fetch_live_crypto_news(symbol="BTCUSDT"):
-    """Fetches fresh real-time headlines from CoinDesk RSS, CoinTelegraph RSS & CryptoCompare (45s cache)."""
+    """100% Free Live News (CoinDesk/CoinTelegraph/Decrypt RSS) + Upcoming USD High-Impact Events (ForexFactory JSON)."""
     import xml.etree.ElementTree as ET
+    from datetime import datetime, timezone, timedelta
+
     now = time.time()
-    if now - _news_cache["time"] < 45 and _news_cache["data"]:
-        return _news_cache["data"]
+    if now - _news_cache["time"] < 60 and (_news_cache["data"] or _news_cache["events"]):
+        return _news_cache["data"], _news_cache["events"]
 
     headlines = []
+    upcoming_events = []
+    headers = {"User-Agent": "Mozilla/5.0"}
+
+    # 1. Free Live Macro Calendar (ForexFactory JSON — Exact IST Time for CPI/FOMC/Fed/NFP)
+    try:
+        ff = requests.get("https://nfs.faireconomy.media/ff_calendar_thisweek.json", headers=headers, timeout=3.5)
+        if ff.status_code == 200:
+            ist_tz = timezone(timedelta(hours=5, minutes=30))
+            now_dt = datetime.now(timezone.utc)
+            for ev in ff.json():
+                if ev.get("country") == "USD" and ev.get("impact") in ("High", "Medium"):
+                    d_str = ev.get("date", "")
+                    if not d_str:
+                        continue
+                    try:
+                        ev_dt = datetime.fromisoformat(d_str.replace("Z", "+00:00"))
+                        diff_hrs = (ev_dt - now_dt).total_seconds() / 3600.0
+                        if -2.0 <= diff_hrs <= 24.0:
+                            ist_str = ev_dt.astimezone(ist_tz).strftime("%d %b %I:%M %p IST")
+                            tag = "🔴HIGH" if ev.get("impact") == "High" else "🟠MED"
+                            fc = f" | Fcst:{ev.get('forecast')}" if ev.get("forecast") else ""
+                            upcoming_events.append(f"[{tag} | {ist_str}] {ev.get('title')}{fc}")
+                    except Exception:
+                        pass
+    except Exception:
+        pass
+
+    # 2. Live Crypto RSS Feeds (CoinDesk + CoinTelegraph + Decrypt)
     rss_feeds = [
         ("CoinDesk", "https://www.coindesk.com/arc/outboundfeeds/rss/"),
         ("CoinTelegraph", "https://cointelegraph.com/rss"),
+        ("Decrypt", "https://decrypt.co/feed"),
     ]
-    headers = {"User-Agent": "Mozilla/5.0"}
-
     for src_name, rss_url in rss_feeds:
         try:
-            r = requests.get(rss_url, headers=headers, timeout=3.5)
+            r = requests.get(rss_url, headers=headers, timeout=3.0)
             if r.status_code == 200 and r.text:
                 root = ET.fromstring(r.content)
-                for item in root.findall(".//item")[:3]:
+                for item in root.findall(".//item")[:2]:
                     title = (item.findtext("title") or "").strip()
                     pub = (item.findtext("pubDate") or "").strip()
                     if title:
-                        short_pub = pub[:22] if pub else "Live"
-                        headlines.append(f"[{src_name} | {short_pub}] {title}")
+                        headlines.append(f"[{src_name} | {pub[:16] if pub else 'Live'}] {title}")
         except Exception:
             pass
 
-    if len(headlines) < 3:
-        coin = symbol.replace("USDT", "")
-        try:
-            url = f"https://min-api.cryptocompare.com/data/v2/news/?lang=EN&categories={coin},BTC,Market,Regulation"
-            r = requests.get(url, timeout=3.5)
-            if r.status_code == 200:
-                for it in r.json().get("Data", [])[:4]:
-                    title = it.get("title", "")
-                    src = it.get("source_info", {}).get("name", "News")
-                    mins_ago = max(1, int((now - int(it.get("published_on", now))) / 60))
-                    if title:
-                        headlines.append(f"[{mins_ago}m ago | {src}] {title}")
-        except Exception:
-            pass
-
+    # 3. Fear & Greed Index
     try:
         fng_r = requests.get("https://api.alternative.me/fng/?limit=1", timeout=2.5)
         if fng_r.status_code == 200:
@@ -5548,10 +5562,15 @@ def fetch_live_crypto_news(symbol="BTCUSDT"):
     except Exception:
         pass
 
-    if headlines:
+    if headlines or upcoming_events:
         _news_cache["time"] = now
         _news_cache["data"] = headlines
-    return headlines or ["Live RSS feed slow — using Gemini Live Web Search."]
+        _news_cache["events"] = upcoming_events
+
+    return (
+        headlines or ["No major breaking crypto headline right now."],
+        upcoming_events or ["Agle 24 ghante me koi High/Medium USD macro event scheduled nahi hai."],
+    )
 
 
 _gemini_models_cache = {"time": 0, "models": []}
@@ -5568,8 +5587,9 @@ def api_ai_mentor():
     question = (data.get("question") or "").strip()
     engine_data = data.get("engine_data", {})
 
-    live_news = fetch_live_crypto_news(symbol)
+    live_news, upcoming_events = fetch_live_crypto_news(symbol)
     news_block = "\n".join(live_news[:6])
+    events_block = "\n".join(upcoming_events[:6])
 
     u_state = engine_data.get("unified_state", "BALANCE")
     u_verdict = engine_data.get("unified_verdict", "WAIT")
@@ -5602,8 +5622,7 @@ CURRENT TIME: {now_ist}
 1. Screen par jo `unified_state` hai wahi orderflow ka sach hai — apna alag signal mat bana!
 2. Agar `bull_trap_fake_pump` TRUE hai, toh saaf warn kar: "⚠️ BULL TRAP / FAKE PUMP — LONG MAT LE".
 3. Agar `short_trap_fake_dump` TRUE hai, toh saaf warn kar: "⚠️ SHORT TRAP / FAKE DUMP — SHORT MAT LE".
-4. LIVE & UPCOMING NEWS TRACKING (MANDATORY): Apne Google Search tool se abhi ki breaking crypto/macro news AUR aane wale 1–12 ghante ke high-impact events (US CPI, PPI, FOMC, Fed speeches, Jobless Claims, BTC/ETH ETF flows, major hacks/liquidations) zaroor check kar.
-5. NEWS DECISION RULE: Agar koi bada high-impact event aane wale 1–2 ghante me (IST time ke hisab se) scheduled hai ya abhi koi sudden breaking news aayi hai, toh trade decision me saaf warn kar (stop-hunt/volatility risk, tight SL ya news ke baad entry). Agar koi bada event near nahi hai, toh saaf likh: "Koi bada upcoming event near nahi hai — pure orderflow trade kar."
+4. UPCOMING NEWS RULE: Niche diye `UPCOMING USD EVENTS` ko check kar. Agar agle 1–3 ghante me koi 🔴HIGH event hai, toh trade decision me saaf warn kar (volatility/stop-hunt risk). Agar koi event nahi hai toh seedha bol: "Koi bada macro event near nahi hai — pure orderflow trade kar."
 
 LIVE 4-PILLAR ENGINE DATA ({symbol} | {timeframe} | Live Px: {engine_data.get('live_price')}):
 - Unified Verdict: {u_state} -> {u_verdict} (Smooth Score: {u_score})
@@ -5619,41 +5638,46 @@ LIVE 4-PILLAR ENGINE DATA ({symbol} | {timeframe} | Live Px: {engine_data.get('l
 LAST 8 CANDLES:
 {candle_lines}
 
-LIVE RSS FEED:
+UPCOMING USD MACRO EVENTS (IST):
+{events_block}
+
+LIVE CRYPTO NEWS:
 {news_block}"""
 
         if is_quick_long:
-            task = "Trader LONG dekh raha hai. 4 chhote Hinglish points me audit de: (1) Verdict: 🟢 LONG CONFIRMED / ⚠️ BULL TRAP (MAT LE) / ⚖️ WAIT (News risk mila kar), (2) 4 Pillars kya bol rahe hain?, (3) Live Breaking News & Upcoming Near-Term Events (exact IST time agar koi high-impact data aane wala hai), (4) Exact Origin SL, Magnet TP aur News-safe Action Plan."
+            task = "Trader LONG dekh raha hai. 4 chhote Hinglish points me audit de: (1) Verdict: 🟢 LONG CONFIRMED / ⚠️ BULL TRAP (MAT LE) / ⚖️ WAIT, (2) 4 Pillars kya bol rahe hain?, (3) Live News & Upcoming USD Events ka impact (IST time), (4) Exact Origin SL aur Magnet TP."
         elif is_quick_short:
-            task = "Trader SHORT dekh raha hai. 4 chhote Hinglish points me audit de: (1) Verdict: 🔴 SHORT CONFIRMED / ⚠️ SHORT TRAP (MAT LE) / ⚖️ WAIT (News risk mila kar), (2) 4 Pillars kya bol rahe hain?, (3) Live Breaking News & Upcoming Near-Term Events (exact IST time agar koi high-impact data aane wala hai), (4) Exact Origin SL, Magnet TP aur News-safe Action Plan."
+            task = "Trader SHORT dekh raha hai. 4 chhote Hinglish points me audit de: (1) Verdict: 🔴 SHORT CONFIRMED / ⚠️ SHORT TRAP (MAT LE) / ⚖️ WAIT, (2) 4 Pillars kya bol rahe hain?, (3) Live News & Upcoming USD Events ka impact (IST time), (4) Exact Origin SL aur Magnet TP."
         else:
-            task = "4 chhote, solid Hinglish points me poora audit de: (1) Final Verdict (Real Trend, Fake Trap ya Balance/Wait — News risk ke sath), (2) Pillar-by-Pillar solid reason, (3) Live Breaking News + Upcoming High-Impact Events (IST time ke sath ki aane wale ghanto me koi volatility khatra hai ya nahi), (4) Exact Action Plan (Entry, Origin SL, Magnet TP)."
+            task = "4 chhote, solid Hinglish points me poora audit de: (1) Final Verdict (Real Trend, Fake Trap ya Balance/Wait?), (2) Pillar-by-Pillar solid reason, (3) Live News + Upcoming USD Macro Events (IST time ke sath volatility risk), (4) Exact Action Plan (Entry, Origin SL, Magnet TP)."
 
-        prompt = f"""Tu ek sharp Institutional 4-Pillar Orderflow + Real-Time Macro/Crypto News Auditor hai.
+        prompt = f"""Tu ek sharp Institutional 4-Pillar Orderflow + Macro News Auditor hai.
 {context_block}
 
 TASK:
 {task}"""
     else:
-        prompt = f"""Tu ek sharp, practical Crypto Trader & Real-Time Market Analyst hai.
+        prompt = f"""Tu ek sharp, practical Crypto Trader & Market Analyst hai.
 CURRENT TIME: {now_ist}
 NIYAM:
 - 100% saaf desi Hinglish (Roman Hindi) me seedha user ke sawal ka jawab de.
-- Koi zabardasti ka 4-pillar template, headings ya faltu lecture mat thop — jitna aur jo pucha gaya hai, bilkul wahi exact aur to-the-point bata.
-- Agar user live news, upcoming events, CPI/Fed, ETF, liquidation, ya kisi coin ke bare me puche, toh apne LIVE Google Search tool ka use karke aaj ki bilkul fresh, real-time news aur exact IST time/numbers bata.
-- Agar user apne chart/trade ke bare me puche, toh niche diye live SA Engine data ko refer karke seedha jawab de.
+- Koi zabardasti ka 4-pillar template, headings ya faltu lecture mat thop — jo pucha gaya hai, seedha wahi exact bata.
+- News ya upcoming events puche jayein toh niche diye LIVE CRYPTO NEWS aur UPCOMING USD MACRO EVENTS (IST) se exact data bata.
 
 USER KA SAWAL:
 "{question}"
 
-REFERENCE LIVE ENGINE SNAPSHOT ({symbol} | {timeframe} | Price: {engine_data.get('live_price')}):
+UPCOMING USD MACRO EVENTS (IST):
+{events_block}
+
+LIVE CRYPTO NEWS:
+{news_block}
+
+LIVE ENGINE SNAPSHOT ({symbol} | {timeframe} | Price: {engine_data.get('live_price')}):
 - State: {u_state} ({u_verdict}) | Score: {u_score}
 - Locked Trend: {json.dumps(lt)} | Traps: {json.dumps(fakes)}
 - Pillars: {json.dumps(pillars)}
-- HTF: {json.dumps(htf)} | SMT: {engine_data.get('swing_smt')} | Targets: {json.dumps(targets)}
-
-RECENT RSS HEADLINES:
-{news_block}"""
+- HTF: {json.dumps(htf)} | SMT: {engine_data.get('swing_smt')} | Targets: {json.dumps(targets)}"""
 
     try:
         g_headers = {"x-goog-api-key": gemini_key, "Content-Type": "application/json"}
@@ -5676,15 +5700,17 @@ RECENT RSS HEADLINES:
 
                     def model_rank(x):
                         xl = x.lower()
-                        if "gemini-2.5-flash" in xl and "lite" not in xl and "preview" not in xl:
-                            return 0
                         if "gemini-2.5-flash-lite" in xl and "preview" not in xl:
-                            return 1
+                            return 0
                         if "gemini-2.0-flash" in xl and "lite" not in xl and "exp" not in xl:
+                            return 1
+                        if "gemini-2.0-flash-lite" in xl:
                             return 2
-                        if "flash-latest" in xl:
+                        if "gemini-2.5-flash" in xl and "preview" not in xl:
                             return 3
-                        return 4
+                        if "flash-latest" in xl or "flash-lite-latest" in xl:
+                            return 4
+                        return 5
 
                     available_models.sort(key=model_rank)
             except Exception:
@@ -5692,9 +5718,10 @@ RECENT RSS HEADLINES:
 
             if not available_models:
                 available_models = [
-                    "models/gemini-2.5-flash",
                     "models/gemini-2.5-flash-lite",
                     "models/gemini-2.0-flash",
+                    "models/gemini-2.0-flash-lite",
+                    "models/gemini-2.5-flash",
                     "models/gemini-flash-latest",
                 ]
             _gemini_models_cache["time"] = now_t
@@ -5704,56 +5731,48 @@ RECENT RSS HEADLINES:
         used_model = ""
         last_err = "Unknown error"
 
-        # Sirf news/event wale sawal par Google Search try karega; 429/400 aaye toh turant Live RSS par fallback!
-        need_web_search = any(w in q_low for w in ("news", "event", "cpi", "fomc", "fed", "etf", "update", "khabar", "aaj"))
-        search_modes = (True, False) if need_web_search else (False,)
-
-        for model_path in available_models[:4]:
+        for model_path in available_models[:5]:
             url = f"https://generativelanguage.googleapis.com/v1beta/{model_path}:generateContent"
-            for use_search in search_modes:
-                try:
-                    payload = {
+            try:
+                resp = requests.post(
+                    url,
+                    headers=g_headers,
+                    json={
                         "contents": [{"parts": [{"text": prompt}]}],
                         "generationConfig": {"temperature": 0.2 if not is_quick_btn else 0.1}
-                    }
-                    if use_search:
-                        payload["tools"] = [{"google_search": {}}]
-
-                    resp = requests.post(url, headers=g_headers, json=payload, timeout=(5.0, 24.0))
-                    if resp.status_code == 200:
-                        rjson = resp.json()
-                        cands = rjson.get("candidates") or []
-                        if cands:
-                            parts = cands[0].get("content", {}).get("parts") or []
-                            txt_parts = [p["text"] for p in parts if isinstance(p, dict) and "text" in p]
-                            if txt_parts:
-                                used_model = model_path.replace("models/", "") + (" + LiveSearch" if use_search else "")
-                                reply_text = "\n".join(txt_parts).strip()
-                                break
-                        last_err = f"{model_path}: Empty candidates"
-                    else:
-                        err_msg = ""
-                        try:
-                            err_msg = resp.json().get("error", {}).get("message", "")[:140]
-                        except Exception:
-                            err_msg = resp.text[:140]
-                        last_err = f"{model_path} -> HTTP {resp.status_code}: {err_msg}"
-                        # 400 ya 429 par bina search ke retry karega; baaki errors par agle model par jayega
-                        if resp.status_code not in (400, 429):
+                    },
+                    timeout=(5.0, 20.0)
+                )
+                if resp.status_code == 200:
+                    rjson = resp.json()
+                    cands = rjson.get("candidates") or []
+                    if cands:
+                        parts = cands[0].get("content", {}).get("parts") or []
+                        txt_parts = [p["text"] for p in parts if isinstance(p, dict) and "text" in p]
+                        if txt_parts:
+                            used_model = model_path.replace("models/", "")
+                            reply_text = "\n".join(txt_parts).strip()
                             break
-                except Exception as ex:
-                    last_err = f"{model_path} -> {str(ex)[:120]}"
-                    break
-            if reply_text:
-                break
+                    last_err = f"{model_path}: Empty candidates"
+                else:
+                    err_msg = ""
+                    try:
+                        err_msg = resp.json().get("error", {}).get("message", "")[:120]
+                    except Exception:
+                        err_msg = resp.text[:120]
+                    last_err = f"{model_path} -> HTTP {resp.status_code}: {err_msg}"
+            except Exception as ex:
+                last_err = f"{model_path} -> {str(ex)[:100]}"
+                continue
 
         if not reply_text:
             _gemini_models_cache["time"] = 0
-            return jsonify({"status": "error", "message": f"Gemini fail hua ({last_err}). 30 sec ruk kar try kar."}), 500
+            return jsonify({"status": "error", "message": f"Gemini busy hai ({last_err}). 15 sec baad try kar."}), 500
 
         if is_quick_btn:
-            news_header = "📰 === LIVE CRYPTO NEWS ===\n" + "\n".join(f"• {h}" for h in live_news[:4])
-            final_output = f"{news_header}\n\n" + "="*55 + f"\n\n🏛️ === 4-PILLAR ORDERFLOW AUDITOR ({used_model}) ===\n{reply_text}"
+            ev_header = "📅 === UPCOMING USD EVENTS (IST) ===\n" + "\n".join(f"• {e}" for e in upcoming_events[:3])
+            news_header = "📰 === LIVE CRYPTO NEWS ===\n" + "\n".join(f"• {h}" for h in live_news[:3])
+            final_output = f"{ev_header}\n\n{news_header}\n\n" + "="*55 + f"\n\n🏛️ === 4-PILLAR ORDERFLOW AUDITOR ({used_model}) ===\n{reply_text}"
         else:
             final_output = f"🤖 ({used_model})\n\n{reply_text}"
 
