@@ -1,11 +1,12 @@
+import gzip
 import json
 import os
 import queue
 import threading
 import time
-import gzip
 from collections import defaultdict, deque
 from decimal import Decimal, ROUND_FLOOR
+
 import requests
 import websocket
 from flask import Flask, jsonify, request
@@ -28,6 +29,7 @@ turso_client = None
 last_turso_cleanup = 0
 
 app = Flask(__name__)
+
 
 def init_turso_table():
     if not TURSO_DATABASE_URL or not TURSO_AUTH_TOKEN:
@@ -60,6 +62,7 @@ def init_turso_table():
             print("[TURSO] Candles table verified/created successfully.")
     except Exception as e:
         print(f"[TURSO] Table initialization failed: {e}")
+
 
 # ============================================================
 # CONFIG (4 OPTIMIZED SYMBOLS FOR RENDER FREE TIER)
@@ -144,11 +147,8 @@ orderbook = {
             "bid": defaultdict(deque),
             "ask": defaultdict(deque),
         },
-        "trade_history": deque(maxlen=500),
         "trade_match_index": defaultdict(deque),
         "liquidity_match_index": defaultdict(deque),
-        "trade_flow_diagnostics": deque(maxlen=50),
-        "match_diagnostics": deque(maxlen=50),
         "last_depth_event_time": None,
         "last_depth_update_id": None,
         "sequence_errors": 0,
@@ -157,14 +157,11 @@ orderbook = {
     for symbol in SYMBOLS
 }
 
-previous_cluster_state = {
-    sym: {"bids": {}, "asks": {}} for sym in SYMBOLS
-}
-
 collector_thread = None
 
+
 # ============================================================
-# STARTUP HYDRATION (LOAD PAST 48H FROM TURSO TO RAM)
+# STARTUP HYDRATION (LOAD PAST 12H FROM TURSO TO RAM)
 # ============================================================
 
 def heal_recent_candles_via_ws():
@@ -231,14 +228,10 @@ def heal_recent_candles_via_ws():
                                 "buy_volume": k_buy,
                                 "sell_volume": k_sell,
                                 "delta": k_delta,
-                                "whale_buy_vol": 0.0,
-                                "whale_sell_vol": 0.0,
-                                "retail_buy_vol": 0.0,
-                                "retail_sell_vol": 0.0,
                                 "trades": k_trades,
                                 "footprint": {},
                             }
-        print("[HEALER] Boot OHLC sync complete (Zero extra Turso writes).")
+        print("[HEALER] Boot OHLC sync complete.")
     except Exception as e:
         print(f"[HEALER] WS Kline sync skipped: {e}")
     finally:
@@ -277,12 +270,6 @@ def load_historical_candles_from_turso():
                     except Exception:
                         fp_dict = {}
 
-                    # Restore exact Whale vs Retail volumes from saved footprint cells on server restart
-                    w_buy_sum = sum(float(v.get("whale_buy", 0.0)) for v in fp_dict.values())
-                    w_sell_sum = sum(float(v.get("whale_sell", 0.0)) for v in fp_dict.values())
-                    r_buy_sum = sum(float(v.get("retail_buy", 0.0)) for v in fp_dict.values())
-                    r_sell_sum = sum(float(v.get("retail_sell", 0.0)) for v in fp_dict.values())
-
                     candle_obj = {
                         "symbol": sym,
                         "timeframe": tf,
@@ -295,10 +282,6 @@ def load_historical_candles_from_turso():
                         "volume": t_vol,
                         "buy_volume": b_vol,
                         "sell_volume": s_vol,
-                        "whale_buy_vol": round(w_buy_sum, 4),
-                        "whale_sell_vol": round(w_sell_sum, 4),
-                        "retail_buy_vol": round(r_buy_sum, 4),
-                        "retail_sell_vol": round(r_sell_sum, 4),
                         "delta": delta,
                         "trades": trades,
                         "poc": poc,
@@ -315,8 +298,9 @@ def load_historical_candles_from_turso():
     except Exception as e:
         print(f"[TURSO] Hydration failed: {e}")
 
+
 # ============================================================
-# HELPERS, DYNAMIC WHALE DETECTOR & FOOTPRINT STAMPING
+# HELPERS, REAL-TIME SPOT/PERP, LIQUIDATIONS & FOOTPRINT
 # ============================================================
 
 def now_ms():
@@ -339,14 +323,27 @@ def round_price_to_step(price, step):
         return float(price)
 
 
-# Pure Orderbook & Trade Accounting Trackers (Zero Circular Volume Inflation!)
 rolling_lot_tracker = {"BTCUSDT": 0.04, "ETHUSDT": 0.40, "SOLUSDT": 4.0, "XRPUSDT": 800.0}
 rolling_book_depth_tracker = {"BTCUSDT": 1.2, "ETHUSDT": 10.0, "SOLUSDT": 60.0, "XRPUSDT": 12000.0}
 last_liq_finalize_ms = {sym: 0 for sym in SYMBOLS}
-paper_post_entry_bounds = {
-    "scalp": {"high": None, "low": None},
-    "intraday": {"high": None, "low": None},
-}
+last_dom_decay_ms = {sym: 0 for sym in SYMBOLS}
+
+spot_flow = {sym: {"trades": deque(maxlen=3500), "cvd_5m": 0.0, "price": None} for sym in SYMBOLS}
+perp_flow = {sym: {"trades": deque(maxlen=3500), "cvd_5m": 0.0} for sym in SYMBOLS}
+liq_feed = {sym: deque(maxlen=100) for sym in SYMBOLS}
+
+
+def _update_5m_cvd(store, sym, t_ms, signed_q, px=None):
+    st = store[sym]
+    q = st["trades"]
+    q.append((t_ms, signed_q))
+    if px is not None:
+        st["price"] = px
+    cut = t_ms - 300000
+    while q and q[0][0] < cut:
+        q.popleft()
+    st["cvd_5m"] = round(sum(x[1] for x in q), 3)
+
 
 dom_raw_telemetry = {sym: defaultdict(lambda: {
     "w_buy": 0.0, "w_sell": 0.0, "r_buy": 0.0, "r_sell": 0.0,
@@ -358,7 +355,6 @@ dom_raw_telemetry = {sym: defaultdict(lambda: {
     "peak_bid": 0.0, "peak_ask": 0.0, "ts": 0
 }) for sym in SYMBOLS}
 
-# 100% Render-Side Millisecond Sliding Window & Real/Fake Direction Engine
 ms_engine_state = {
     sym: {
         "ticks": deque(maxlen=160),
@@ -386,42 +382,13 @@ def create_empty_candle(symbol, timeframe, start, open_price):
         "volume": 0.0,
         "buy_volume": 0.0,
         "sell_volume": 0.0,
-        "whale_buy_vol": 0.0,
-        "whale_sell_vol": 0.0,
-        "retail_buy_vol": 0.0,
-        "retail_sell_vol": 0.0,
         "delta": 0.0,
         "trades": 0,
         "footprint": {},
     }
 
 
-cluster_behavior_tracker = {
-    sym: {
-        "anchor_px": None,
-        "stuck_start_ms": 0,
-        "stuck_buy_vol": 0.0,
-        "stuck_sell_vol": 0.0,
-        "stuck_trades": 0,
-        "disp_start_px": None,
-        "disp_ts": 0,
-        "disp_vol": 0.0,
-        "disp_trades": 0,
-        "disp_dir": 0,
-    }
-    for sym in SYMBOLS
-}
-
-
-def add_trade_to_candle(
-    candle, price, quantity, is_buyer_maker, price_level=None,
-    inst_mode="RETAIL", absorbed_vol=0.0
-):
-    """
-    100% Pure Accounting:
-    - Never fabricates or double-credits opposite volume on absorption.
-    - Iceberg reload is strictly max(0, Executed_Volume - Peak_Visible_Book).
-    """
+def add_trade_to_candle(candle, price, quantity, is_buyer_maker, price_level=None):
     candle["high"] = max(candle["high"], price)
     candle["low"] = min(candle["low"], price)
     candle["close"] = price
@@ -440,18 +407,12 @@ def add_trade_to_candle(
             "price": price_level,
             "buy": 0.0,
             "sell": 0.0,
-            "whale_buy": 0.0,
-            "whale_sell": 0.0,
-            "retail_buy": 0.0,
-            "retail_sell": 0.0,
-            "whale_trades": 0,
             "delta": 0.0,
             "volume": 0.0,
             "trades": 0,
             "pulled_qty": 0.0,
             "bid_pulled": 0.0,
             "ask_pulled": 0.0,
-            "whale_pull_chunks": 0,
             "status": "NORMAL",
         }
         candle["footprint"][key] = level
@@ -459,75 +420,48 @@ def add_trade_to_candle(
     if is_buyer_maker:
         candle["sell_volume"] += quantity
         level["sell"] += quantity
-        if inst_mode == "DISP_WHALE":
-            candle["whale_sell_vol"] = float(candle.get("whale_sell_vol", 0.0)) + quantity
-            level["whale_sell"] = float(level.get("whale_sell", 0.0)) + quantity
-            level["whale_trades"] = int(level.get("whale_trades", 0)) + 1
-        else:
-            candle["retail_sell_vol"] = float(candle.get("retail_sell_vol", 0.0)) + quantity
-            level["retail_sell"] = float(level.get("retail_sell", 0.0)) + quantity
-            if inst_mode == "ABS_WHALE":
-                level["status"] = "HEAVY ABSORPTION"
     else:
         candle["buy_volume"] += quantity
         level["buy"] += quantity
-        if inst_mode == "DISP_WHALE":
-            candle["whale_buy_vol"] = float(candle.get("whale_buy_vol", 0.0)) + quantity
-            level["whale_buy"] = float(level.get("whale_buy", 0.0)) + quantity
-            level["whale_trades"] = int(level.get("whale_trades", 0)) + 1
-        else:
-            candle["retail_buy_vol"] = float(candle.get("retail_buy_vol", 0.0)) + quantity
-            level["retail_buy"] = float(level.get("retail_buy", 0.0)) + quantity
-            if inst_mode == "ABS_WHALE":
-                level["status"] = "HEAVY ABSORPTION"
 
     candle["delta"] = candle["buy_volume"] - candle["sell_volume"]
     level["volume"] += quantity
     level["trades"] += 1
     level["delta"] = level["buy"] - level["sell"]
 
-    # Strict Institutional Iceberg Reload Math (Filters out normal MM replenishment noise!)
+    # Real-Time Institutional Iceberg Reload Detection (1.85x visible book)
     if candle["timeframe"] == "1m":
         d_raw = dom_raw_telemetry[symbol]
         d_cell = d_raw[price_level]
         d_cell["ts"] = now_ms()
-        ice_min_vol = max(rolling_book_depth_tracker.get(symbol, 1.0) * 2.5, rolling_lot_tracker.get(symbol, 0.04) * 18.0)
+        ice_min_vol = max(rolling_book_depth_tracker.get(symbol, 1.0) * 1.9, rolling_lot_tracker.get(symbol, 0.04) * 14.0)
         if is_buyer_maker:
-            if inst_mode == "DISP_WHALE":
-                d_cell["w_sell"] += quantity
-            else:
-                d_cell["r_sell"] += quantity
+            d_cell["r_sell"] += quantity
             c_sell_exec = sum(
-                (d_raw.get(round_price_to_step(price_level + k * step, step)) or {}).get("w_sell", 0.0)
-                + (d_raw.get(round_price_to_step(price_level + k * step, step)) or {}).get("r_sell", 0.0)
+                (d_raw.get(round_price_to_step(price_level + k * step, step)) or {}).get("r_sell", 0.0)
                 for k in (-1, 0, 1)
             )
             c_peak_bid = sum(
                 (d_raw.get(round_price_to_step(price_level + k * step, step)) or {}).get("peak_bid", 0.0)
                 for k in (-1, 0, 1)
             )
-            if c_peak_bid > 0 and c_sell_exec >= ice_min_vol and c_sell_exec > c_peak_bid * 2.40:
+            if c_peak_bid > 0 and c_sell_exec >= ice_min_vol and c_sell_exec > c_peak_bid * 1.85:
                 d_cell["iceberg_bid"] = round(c_sell_exec - c_peak_bid, 4)
         else:
-            if inst_mode == "DISP_WHALE":
-                d_cell["w_buy"] += quantity
-            else:
-                d_cell["r_buy"] += quantity
+            d_cell["r_buy"] += quantity
             c_buy_exec = sum(
-                (d_raw.get(round_price_to_step(price_level + k * step, step)) or {}).get("w_buy", 0.0)
-                + (d_raw.get(round_price_to_step(price_level + k * step, step)) or {}).get("r_buy", 0.0)
+                (d_raw.get(round_price_to_step(price_level + k * step, step)) or {}).get("r_buy", 0.0)
                 for k in (-1, 0, 1)
             )
             c_peak_ask = sum(
                 (d_raw.get(round_price_to_step(price_level + k * step, step)) or {}).get("peak_ask", 0.0)
                 for k in (-1, 0, 1)
             )
-            if c_peak_ask > 0 and c_buy_exec >= ice_min_vol and c_buy_exec > c_peak_ask * 2.40:
+            if c_peak_ask > 0 and c_buy_exec >= ice_min_vol and c_buy_exec > c_peak_ask * 1.85:
                 d_cell["iceberg_ask"] = round(c_buy_exec - c_peak_ask, 4)
 
 
 def stamp_liquidity_event_to_active_candles(symbol, price_str, side, pulled_qty, old_book_qty, status_str):
-    """FOOTPRINT RULE: Stamps >=10s Aged Resting Wall pulls across the active 18-step cluster zone!"""
     step = PRICE_STEP.get(symbol, 1.0)
     try:
         p_float = float(price_str)
@@ -536,9 +470,6 @@ def stamp_liquidity_event_to_active_candles(symbol, price_str, side, pulled_qty,
     bucket_price = round_price_to_step(p_float, step)
     key = str(bucket_price)
     max_distance = step * 18.0
-
-    dyn_book_ref = rolling_book_depth_tracker.get(symbol, 1.0)
-    whale_chunk_cut = max(dyn_book_ref * 1.35, rolling_lot_tracker.get(symbol, 0.05) * 6.0)
 
     with lock:
         live_px = last_trade.get(symbol, {}).get("price")
@@ -557,18 +488,12 @@ def stamp_liquidity_event_to_active_candles(symbol, price_str, side, pulled_qty,
                         "price": bucket_price,
                         "buy": 0.0,
                         "sell": 0.0,
-                        "whale_buy": 0.0,
-                        "whale_sell": 0.0,
-                        "retail_buy": 0.0,
-                        "retail_sell": 0.0,
-                        "whale_trades": 0,
                         "delta": 0.0,
                         "volume": 0.0,
                         "trades": 0,
                         "pulled_qty": 0.0,
                         "bid_pulled": 0.0,
                         "ask_pulled": 0.0,
-                        "whale_pull_chunks": 0,
                         "max_book_seen": 0.0,
                         "status": "NORMAL",
                     }
@@ -579,9 +504,6 @@ def stamp_liquidity_event_to_active_candles(symbol, price_str, side, pulled_qty,
                     peak_seen = max(float(level.get("max_book_seen", 0.0)), float(old_book_qty), p_val)
                     level["max_book_seen"] = peak_seen
                     max_allowed_pull = peak_seen * 1.30
-
-                    if p_val >= whale_chunk_cut:
-                        level["whale_pull_chunks"] = int(level.get("whale_pull_chunks", 0)) + 1
 
                     if str(side).lower() == "bid":
                         new_bp = min(float(level.get("bid_pulled", 0.0)) + p_val, max_allowed_pull)
@@ -602,26 +524,20 @@ def stamp_liquidity_event_to_active_candles(symbol, price_str, side, pulled_qty,
 
 ORDERBOOK_SNAPSHOT_LIMIT = 1000
 
+
 def fetch_orderbook_snapshot_ws(symbol):
     SNAPSHOT_DEADLINE = 20
     SOCKET_TIMEOUT = 6
     ws = None
-
     try:
-        ws_url = "wss://ws-fapi.binance.com/ws-fapi/v1"
-        ws = websocket.create_connection(ws_url, timeout=SOCKET_TIMEOUT)
+        ws = websocket.create_connection("wss://ws-fapi.binance.com/ws-fapi/v1", timeout=SOCKET_TIMEOUT)
         ws.settimeout(SOCKET_TIMEOUT)
-
         request_id = int(time.time() * 1000) % 1000000000
-        req = {
+        ws.send(json.dumps({
             "id": request_id,
             "method": "depth",
-            "params": {
-                "symbol": symbol,
-                "limit": ORDERBOOK_SNAPSHOT_LIMIT,
-            },
-        }
-        ws.send(json.dumps(req))
+            "params": {"symbol": symbol, "limit": ORDERBOOK_SNAPSHOT_LIMIT},
+        }))
 
         deadline = time.time() + SNAPSHOT_DEADLINE
         while time.time() < deadline:
@@ -635,24 +551,15 @@ def fetch_orderbook_snapshot_ws(symbol):
                 continue
             except Exception:
                 return None
-
             if not raw:
                 continue
-
             response = json.loads(raw)
             if response.get("id") != request_id:
                 continue
-
             if response.get("status") != 200:
                 return None
-
             result = response.get("result")
-            if (
-                isinstance(result, dict)
-                and result.get("lastUpdateId") is not None
-                and isinstance(result.get("bids"), list)
-                and isinstance(result.get("asks"), list)
-            ):
+            if isinstance(result, dict) and result.get("lastUpdateId") is not None:
                 return result
             return None
         return None
@@ -665,6 +572,7 @@ def fetch_orderbook_snapshot_ws(symbol):
             except Exception:
                 pass
 
+
 # ============================================================
 # EXECUTION MATCHING & FIFO/LIFO ACCOUNTING
 # ============================================================
@@ -672,7 +580,6 @@ def fetch_orderbook_snapshot_ws(symbol):
 def finalize_liquidity_records(symbol, current_time_ms=None):
     if symbol not in orderbook:
         return 0
-
     has_event_time = current_time_ms is not None
     if current_time_ms is None:
         current_time_ms = now_ms()
@@ -684,7 +591,6 @@ def finalize_liquidity_records(symbol, current_time_ms=None):
     for record in history:
         if not isinstance(record, dict) or record.get("finalized"):
             continue
-
         record_time = int(record.get("time", current_time_ms))
         if current_time_ms - record_time < 450:
             continue
@@ -692,7 +598,6 @@ def finalize_liquidity_records(symbol, current_time_ms=None):
         reduced_qty = float(record.get("reduced_qty", 0.0))
         executed_qty = min(float(record.get("executed_qty", 0.0)), reduced_qty)
         total_unmatched_qty = max(0.0, reduced_qty - executed_qty)
-
         aged_unmatched_raw = float(record.get("aged_unmatched_qty", 0.0))
         aged_consumed_qty = float(record.get("aged_consumed_qty", 0.0))
 
@@ -718,12 +623,8 @@ def finalize_liquidity_records(symbol, current_time_ms=None):
 
         if pulled_qty > 0.0 and record["status"] != "HEAVY ABSORPTION":
             stamp_liquidity_event_to_active_candles(
-                symbol,
-                record.get("price"),
-                record.get("side"),
-                pulled_qty,
-                max(aged_consumed_qty, pulled_qty),
-                record["status"],
+                symbol, record.get("price"), record.get("side"),
+                pulled_qty, max(aged_consumed_qty, pulled_qty), record["status"],
             )
         finalized_count += 1
 
@@ -731,10 +632,7 @@ def finalize_liquidity_records(symbol, current_time_ms=None):
     if isinstance(liquidity_index, dict):
         history_ids = {id(r) for r in history if isinstance(r, dict)}
         for key, records in list(liquidity_index.items()):
-            retained = deque(
-                r for r in records
-                if isinstance(r, dict) and id(r) in history_ids and not r.get("finalized")
-            )
+            retained = deque(r for r in records if isinstance(r, dict) and id(r) in history_ids and not r.get("finalized"))
             if retained:
                 liquidity_index[key] = retained
             else:
@@ -746,8 +644,7 @@ def finalize_liquidity_records(symbol, current_time_ms=None):
         for key, trades in list(trade_index.items()):
             retained_trades = deque(
                 t for t in trades
-                if isinstance(t, dict)
-                and float(t.get("remaining_qty", 0.0)) > 1e-12
+                if isinstance(t, dict) and float(t.get("remaining_qty", 0.0)) > 1e-12
                 and (trade_cutoff is None or int(t.get("time", 0)) >= trade_cutoff)
             )
             if retained_trades:
@@ -761,78 +658,46 @@ def finalize_liquidity_records(symbol, current_time_ms=None):
 def record_trade_for_execution_matching(symbol, price, quantity, trade_time, is_buyer_maker):
     if symbol not in orderbook:
         return 0.0
-
-    price = float(price)
-    quantity = float(quantity)
-    trade_time = int(trade_time)
-    is_buyer_maker = bool(is_buyer_maker)
-
+    price, quantity, trade_time, is_buyer_maker = float(price), float(quantity), int(trade_time), bool(is_buyer_maker)
     if price <= 0.0 or quantity <= 0.0:
         return 0.0
 
     state = orderbook[symbol]
     expected_side = "bid" if is_buyer_maker else "ask"
-    price_key = round(price, 8)
-
-    trade_match_index = state["trade_match_index"]
-    liquidity_match_index = state["liquidity_match_index"]
-    same_price_key = (expected_side, price_key)
+    same_price_key = (expected_side, round(price, 8))
 
     trade_record = {
-        "time": trade_time,
-        "price": price,
-        "quantity": quantity,
-        "remaining_qty": quantity,
-        "is_buyer_maker": is_buyer_maker,
+        "time": trade_time, "price": price, "quantity": quantity,
+        "remaining_qty": quantity, "is_buyer_maker": is_buyer_maker,
     }
-
-    trade_match_index[same_price_key].append(trade_record)
-    matching_records = liquidity_match_index.get(same_price_key, ())
+    state["trade_match_index"][same_price_key].append(trade_record)
     matched_total = 0.0
     epsilon = 1e-12
 
-    for liquidity in matching_records:
+    for liquidity in state["liquidity_match_index"].get(same_price_key, ()):
         if trade_record["remaining_qty"] <= epsilon:
             break
         if liquidity.get("finalized"):
             continue
-
         reduced_qty = float(liquidity.get("reduced_qty", 0.0))
         executed_qty = float(liquidity.get("executed_qty", 0.0))
-        liquidity_time = int(liquidity.get("time", trade_time))
-        liquidity_price = float(liquidity.get("price", price))
-
         remaining_reduction = max(0.0, reduced_qty - executed_qty)
         if remaining_reduction <= epsilon:
             continue
-
-        time_difference = trade_time - liquidity_time
-        if time_difference < -300 or time_difference > 1500:
+        td = trade_time - int(liquidity.get("time", trade_time))
+        if td < -300 or td > 1500 or abs(float(liquidity.get("price", price)) - price) > 1e-6:
             continue
-        if abs(liquidity_price - price) > 1e-6:
-            continue
-
-        available_trade = max(0.0, float(trade_record["remaining_qty"]))
-        matched_qty = min(available_trade, remaining_reduction)
+        matched_qty = min(max(0.0, float(trade_record["remaining_qty"])), remaining_reduction)
         if matched_qty <= epsilon:
             continue
-
-        new_executed_qty = min(reduced_qty, executed_qty + matched_qty)
-        actual_matched_qty = max(0.0, new_executed_qty - executed_qty)
-        if actual_matched_qty <= epsilon:
-            continue
-
-        liquidity["executed_qty"] = new_executed_qty
-        liquidity["unmatched_qty"] = max(0.0, reduced_qty - new_executed_qty)
-        # Deduct late trade directly from aged_unmatched_qty so eaten walls NEVER register as pulls!
-        liquidity["aged_unmatched_qty"] = max(0.0, float(liquidity.get("aged_unmatched_qty", 0.0)) - actual_matched_qty)
-        liquidity["aged_executed_qty"] = float(liquidity.get("aged_executed_qty", 0.0)) + actual_matched_qty
-        liquidity["pulled_qty"] = 0.0
-        liquidity["pull_pct"] = 0.0
-        liquidity["status"] = "reduction_pending"
-
-        trade_record["remaining_qty"] = max(0.0, available_trade - actual_matched_qty)
-        matched_total += actual_matched_qty
+        new_executed = min(reduced_qty, executed_qty + matched_qty)
+        actual_matched = max(0.0, new_executed - executed_qty)
+        liquidity["executed_qty"] = new_executed
+        liquidity["unmatched_qty"] = max(0.0, reduced_qty - new_executed)
+        liquidity["aged_unmatched_qty"] = max(0.0, float(liquidity.get("aged_unmatched_qty", 0.0)) - actual_matched)
+        liquidity["aged_executed_qty"] = float(liquidity.get("aged_executed_qty", 0.0)) + actual_matched
+        trade_record["remaining_qty"] = max(0.0, float(trade_record["remaining_qty"]) - actual_matched)
+        matched_total += actual_matched
 
     return matched_total
 
@@ -840,51 +705,31 @@ def record_trade_for_execution_matching(symbol, price, quantity, trade_time, is_
 def match_trade_to_liquidity_reduction(symbol, liquidity_side, liquidity_price, reduced_qty, reduction_time):
     if symbol not in orderbook:
         return 0.0
-
-    liquidity_price_float = float(liquidity_price)
-    reduced_qty_float = float(reduced_qty)
-    reduction_time_int = int(reduction_time)
-
-    if liquidity_price_float <= 0 or reduced_qty_float <= 0:
+    lp, rq, rt = float(liquidity_price), float(reduced_qty), int(reduction_time)
+    if lp <= 0 or rq <= 0:
         return 0.0
-
-    expected_is_buyer_maker = (liquidity_side == "bid")
-    price_key = round(liquidity_price_float, 8)
-    state = orderbook[symbol]
-    trade_index = state["trade_match_index"]
-
-    trades_at_price = trade_index.get((liquidity_side, price_key), ())
+    expected_maker = (liquidity_side == "bid")
+    trades_at = orderbook[symbol]["trade_match_index"].get((liquidity_side, round(lp, 8)), ())
     matched_qty = 0.0
-
-    if not trades_at_price:
-        return 0.0
-
-    for trade in trades_at_price:
-        if matched_qty >= reduced_qty_float:
+    for trade in trades_at:
+        if matched_qty >= rq:
             break
-        trade_time = int(trade.get("time", 0))
-        trade_remaining = float(trade.get("remaining_qty", 0.0))
-        if trade_remaining <= 1e-12:
+        rem = float(trade.get("remaining_qty", 0.0))
+        if rem <= 1e-12 or bool(trade.get("is_buyer_maker")) != expected_maker:
             continue
-        if bool(trade.get("is_buyer_maker")) != expected_is_buyer_maker:
+        td = int(trade.get("time", 0)) - rt
+        if td < -300 or td > 1500:
             continue
-
-        time_diff_ms = trade_time - reduction_time_int
-        if time_diff_ms < -300 or time_diff_ms > 1500:
+        take = min(rem, rq - matched_qty)
+        if take <= 1e-12:
             continue
-
-        available_reduction = reduced_qty_float - matched_qty
-        qty_to_match = min(trade_remaining, available_reduction)
-        if qty_to_match <= 1e-12:
-            continue
-
-        trade["remaining_qty"] = max(0.0, trade_remaining - qty_to_match)
-        matched_qty += qty_to_match
-
+        trade["remaining_qty"] = max(0.0, rem - take)
+        matched_qty += take
     return matched_qty
 
+
 # ============================================================
-# ORDERBOOK EVENT APPLICATION (DYNAMIC DEPTH & SPOOF TRACKING)
+# ORDERBOOK EVENT APPLICATION (EXACT 1s DECAY & SPOOF/PULL)
 # ============================================================
 
 def apply_orderbook_event(symbol, event):
@@ -906,20 +751,25 @@ def apply_orderbook_event(symbol, event):
     aged_10s_gate = max(dyn_book_avg * 0.22, rolling_lot_tracker.get(symbol, 0.04) * 1.6)
     MIN_WALL_AGE_MS = 10000
 
-    # Keep row-level flash counters fresh via smooth decay, while ms_engine_state tracks exact 3.5s window!
-    if event_update_id % 15 == 0 and dom_raw:
+    # Exact 1-second timestamp decay (Flash Spoofs clear fast, Icebergs & 10s Walls stay clean)
+    if event_time - last_dom_decay_ms.get(symbol, 0) >= 1000 and dom_raw:
+        steps = min(5, max(1, (event_time - last_dom_decay_ms.get(symbol, 0)) // 1000))
+        last_dom_decay_ms[symbol] = event_time
+        fast_f = 0.72 ** steps
+        slow_f = 0.975 ** steps
         cutoff_ts = event_time - 90000
         for k_px, v_obj in list(dom_raw.items()):
             if v_obj["ts"] > 0 and v_obj["ts"] < cutoff_ts:
                 dom_raw.pop(k_px, None)
             else:
-                v_obj["ms_bid_add"] = round(float(v_obj.get("ms_bid_add", 0.0)) * 0.78, 4)
-                v_obj["ms_ask_add"] = round(float(v_obj.get("ms_ask_add", 0.0)) * 0.78, 4)
-                v_obj["flash_bid_pull"] = round(float(v_obj.get("flash_bid_pull", 0.0)) * 0.78, 4)
-                v_obj["flash_ask_pull"] = round(float(v_obj.get("flash_ask_pull", 0.0)) * 0.78, 4)
-                # Smooth rolling decay for >=10s walls, executions & icebergs so 30m+ old zombie data NEVER causes lag!
-                for k_slow in ("aged_bid_pull", "aged_ask_pull", "aged_bid_exec", "aged_ask_exec", "iceberg_bid", "iceberg_ask", "w_buy", "w_sell", "r_buy", "r_sell", "peak_bid", "peak_ask"):
-                    v_obj[k_slow] = round(float(v_obj.get(k_slow, 0.0)) * 0.94, 4)
+                for k_f in ("ms_bid_add", "ms_ask_add", "flash_bid_pull", "flash_ask_pull"):
+                    v_obj[k_f] = round(float(v_obj.get(k_f, 0.0)) * fast_f, 4)
+                for k_s in (
+                    "aged_bid_pull", "aged_ask_pull", "aged_bid_exec", "aged_ask_exec",
+                    "iceberg_bid", "iceberg_ask", "w_buy", "w_sell", "r_buy", "r_sell",
+                    "peak_bid", "peak_ask"
+                ):
+                    v_obj[k_s] = round(float(v_obj.get(k_s, 0.0)) * slow_f, 4)
 
     tick_bid_add = 0.0
     tick_ask_add = 0.0
@@ -934,7 +784,6 @@ def apply_orderbook_event(symbol, event):
             p_flt = float(price)
             new_quantity = float(quantity)
             old_quantity = float(book.get(price, 0.0))
-
             added_qty = max(new_quantity - old_quantity, 0.0)
             reduced_qty = max(old_quantity - new_quantity, 0.0)
 
@@ -964,11 +813,8 @@ def apply_orderbook_event(symbol, event):
 
             if added_qty > 1e-8:
                 lots.append({
-                    "original_qty": added_qty,
-                    "remaining_qty": added_qty,
-                    "time": event_time,
-                    "origin": "depth_add",
-                    "update_id": event_update_id,
+                    "original_qty": added_qty, "remaining_qty": added_qty,
+                    "time": event_time, "origin": "depth_add", "update_id": event_update_id,
                 })
                 if d_cell is not None:
                     if is_bid:
@@ -982,16 +828,10 @@ def apply_orderbook_event(symbol, event):
                     else:
                         tick_ask_add += cap_add
 
-            aged_consumed_qty = 0.0
-            aged_executed_qty = 0.0
-            aged_unmatched_qty = 0.0
-            flash_unmatched_qty = 0.0
+            aged_consumed_qty = aged_executed_qty = aged_unmatched_qty = flash_unmatched_qty = 0.0
 
             if reduced_qty > 1e-8:
-                executed_qty = match_trade_to_liquidity_reduction(
-                    symbol, side, price, reduced_qty, event_time
-                )
-                executed_qty = min(max(float(executed_qty), 0.0), reduced_qty)
+                executed_qty = min(max(float(match_trade_to_liquidity_reduction(symbol, side, price, reduced_qty, event_time)), 0.0), reduced_qty)
                 canceled_qty = max(reduced_qty - executed_qty, 0.0)
 
                 rem_exec = executed_qty
@@ -1001,14 +841,12 @@ def apply_orderbook_event(symbol, event):
                     if lot_rem <= 1e-12:
                         lots.popleft()
                         continue
-
                     take = min(lot_rem, rem_exec)
                     oldest_lot["remaining_qty"] = max(0.0, lot_rem - take)
                     lot_age = max(0, event_time - int(oldest_lot.get("time", event_time)))
                     if lot_age >= MIN_WALL_AGE_MS or oldest_lot.get("origin") == "snapshot":
                         aged_consumed_qty += take
                         aged_executed_qty += take
-
                     rem_exec -= take
                     if oldest_lot["remaining_qty"] <= 1e-12:
                         lots.popleft()
@@ -1020,11 +858,9 @@ def apply_orderbook_event(symbol, event):
                     if lot_rem <= 1e-12:
                         lots.pop()
                         continue
-
                     take = min(lot_rem, rem_cancel)
                     newest_lot["remaining_qty"] = max(0.0, lot_rem - take)
                     lot_age = max(0, event_time - int(newest_lot.get("time", event_time)))
-
                     if lot_age >= MIN_WALL_AGE_MS or newest_lot.get("origin") == "snapshot":
                         if canceled_qty >= aged_10s_gate:
                             aged_consumed_qty += take
@@ -1032,14 +868,12 @@ def apply_orderbook_event(symbol, event):
                     else:
                         if canceled_qty >= ms_flash_gate:
                             flash_unmatched_qty += take
-
                     rem_cancel -= take
                     if newest_lot["remaining_qty"] <= 1e-12:
                         lots.pop()
 
                 if rem_cancel > 1e-8 and canceled_qty >= ms_flash_gate:
                     flash_unmatched_qty += rem_cancel
-
                 if not lots:
                     state["liquidity_lots"][side].pop(price, None)
 
@@ -1067,59 +901,34 @@ def apply_orderbook_event(symbol, event):
                         else:
                             d_cell["aged_ask_pull"] = round(d_cell["aged_ask_pull"] + aged_unmatched_qty, 4)
 
-                    
-
                     liquidity_record = {
-                        "time": event_time,
-                        "update_id": event_update_id,
-                        "side": side,
-                        "price": price,
-                        "old_qty": old_quantity,
-                        "new_qty": new_quantity,
-                        "added_qty": added_qty,
-                        "reduced_qty": reduced_qty,
-                        "executed_qty": executed_qty,
-                        "unmatched_qty": canceled_qty,
-                        "aged_consumed_qty": aged_consumed_qty,
-                        "aged_executed_qty": aged_executed_qty,
-                        "aged_unmatched_qty": aged_unmatched_qty,
-                        "pulled_qty": 0.0,
-                        "pull_pct": 0.0,
-                        "finalized": False,
-                        "fifo_reduction": True,
-                        "status": "reduction_pending",
+                        "time": event_time, "update_id": event_update_id, "side": side, "price": price,
+                        "reduced_qty": reduced_qty, "executed_qty": executed_qty, "unmatched_qty": canceled_qty,
+                        "aged_consumed_qty": aged_consumed_qty, "aged_executed_qty": aged_executed_qty,
+                        "aged_unmatched_qty": aged_unmatched_qty, "pulled_qty": 0.0, "pull_pct": 0.0,
+                        "finalized": False, "status": "reduction_pending",
                     }
                     state["liquidity_history"].append(liquidity_record)
-                    price_key = round(p_flt, 8)
-                    liquidity_index[(side, price_key)].append(liquidity_record)
-            else:
-                if not lots:
-                    state["liquidity_lots"][side].pop(price, None)
+                    liquidity_index[(side, round(p_flt, 8))].append(liquidity_record)
+            elif not lots:
+                state["liquidity_lots"][side].pop(price, None)
 
     process_side("bid", event.get("b", []), state["bids"])
     process_side("ask", event.get("a", []), state["asks"])
 
-    # =========================================================================
-    # RENDER-SIDE 100ms SLIDING WINDOW IMPULSE & FAKE/REAL DIRECTION ENGINE
-    # =========================================================================
     ms_st = ms_engine_state[symbol]
     ticks_q = ms_st["ticks"]
     tick_net = (tick_bid_add - tick_bid_pull) - (tick_ask_add - tick_ask_pull)
     cur_px_val = float(live_px) if live_px is not None else 0.0
-
     if abs(tick_net) > 1e-6 or not ticks_q:
         ticks_q.append((event_time, tick_net, cur_px_val))
 
-    # Purge any tick older than 3.5 seconds (3500ms) so msΔ NEVER gets stuck!
     win_cutoff = event_time - 3500
     while ticks_q and ticks_q[0][0] < win_cutoff:
         ticks_q.popleft()
 
-    win_ms_delta = 0.0
-    recent_1s_delta = 0.0
-    peak_burst = 0.0
+    win_ms_delta = recent_1s_delta = peak_burst = 0.0
     cut_1s = event_time - 1100
-
     for t_ms, t_net, _ in ticks_q:
         win_ms_delta += t_net
         if t_ms >= cut_1s:
@@ -1130,44 +939,33 @@ def apply_orderbook_event(symbol, event):
     px_drift = (cur_px_val - ticks_q[0][2]) if (len(ticks_q) >= 2 and ticks_q[0][2] > 0 and cur_px_val > 0) else 0.0
     sig_thresh = max(dyn_book_avg * 0.85, rolling_lot_tracker.get(symbol, 0.04) * 5.0)
 
-    ms_dir_state = "NEU"
-    ms_dir_label = "⚪MS:NEU"
+    ms_dir_state, ms_dir_label = "NEU", "⚪MS:NEU"
     if win_ms_delta >= sig_thresh:
         if px_drift < -step * 0.5 and recent_1s_delta > sig_thresh * 0.35:
-            ms_dir_state = "BULL"
-            ms_dir_label = "🛡️MS:BEAR-TRAP(BID-RELOAD)"
+            ms_dir_state, ms_dir_label = "BULL", "🛡️MS:BEAR-TRAP(BID-RELOAD)"
         elif recent_1s_delta >= -sig_thresh * 0.25:
-            ms_dir_state = "BULL"
-            ms_dir_label = "🟢MS:BULL-DRIVE"
+            ms_dir_state, ms_dir_label = "BULL", "🟢MS:BULL-DRIVE"
     elif win_ms_delta <= -sig_thresh:
         if px_drift > step * 0.5 and recent_1s_delta < -sig_thresh * 0.35:
-            ms_dir_state = "BEAR"
-            ms_dir_label = "🎭MS:BULL-TRAP(ASK-CAP)"
+            ms_dir_state, ms_dir_label = "BEAR", "🎭MS:BULL-TRAP(ASK-CAP)"
         elif recent_1s_delta <= sig_thresh * 0.25:
-            ms_dir_state = "BEAR"
-            ms_dir_label = "🔴MS:BEAR-DRIVE"
+            ms_dir_state, ms_dir_label = "BEAR", "🔴MS:BEAR-DRIVE"
 
-    ms_st["ms_delta"] = round(win_ms_delta, 3)
-    ms_st["accel_1s"] = round(recent_1s_delta, 3)
-    ms_st["peak_burst"] = round(peak_burst, 3)
-    ms_st["state"] = ms_dir_state
-    ms_st["dir_label"] = ms_dir_label
-    ms_st["updated_ms"] = event_time
-
+    ms_st.update({
+        "ms_delta": round(win_ms_delta, 3), "accel_1s": round(recent_1s_delta, 3),
+        "peak_burst": round(peak_burst, 3), "state": ms_dir_state,
+        "dir_label": ms_dir_label, "updated_ms": event_time,
+    })
     state["last_update_id"] = event_update_id
     state["last_depth_update_id"] = event_update_id
     state["last_depth_event_time"] = now_ms()
+
 
 # ============================================================
 # ORDERBOOK INITIALIZATION & BUFFER AUTO-CATCHUP
 # ============================================================
 
 def initialize_orderbook(symbol):
-    RETRY_BASE_SECONDS = 0.5
-    RETRY_MAX_SECONDS = 5.0
-    BRIDGE_TIMEOUT_SECONDS = 20.0
-    BRIDGE_CHECK_INTERVAL = 0.05
-
     with lock:
         state = orderbook[symbol]
         if state.get("_init_worker_active", False):
@@ -1177,11 +975,7 @@ def initialize_orderbook(symbol):
         state["resyncing"] = True
 
     attempt = 0
-    snapshot = None
-    snapshot_id = None
-    snapshot_bids = None
-    snapshot_asks = None
-    bridge_started = None
+    snapshot = snapshot_id = snapshot_bids = snapshot_asks = bridge_started = None
 
     try:
         while True:
@@ -1198,18 +992,13 @@ def initialize_orderbook(symbol):
                     new_snapshot = fetch_orderbook_snapshot_ws(symbol)
 
                 if not isinstance(new_snapshot, dict):
-                    delay = min(RETRY_BASE_SECONDS * (2 ** min(attempt - 1, 4)), RETRY_MAX_SECONDS)
-                    time.sleep(delay)
+                    time.sleep(min(0.5 * (2 ** min(attempt - 1, 4)), 5.0))
                     continue
 
                 try:
                     snapshot_id = int(new_snapshot["lastUpdateId"])
-                    snapshot_bids = {
-                        str(p): float(q) for p, q in new_snapshot.get("bids", []) if float(q) > 0
-                    }
-                    snapshot_asks = {
-                        str(p): float(q) for p, q in new_snapshot.get("asks", []) if float(q) > 0
-                    }
+                    snapshot_bids = {str(p): float(q) for p, q in new_snapshot.get("bids", []) if float(q) > 0}
+                    snapshot_asks = {str(p): float(q) for p, q in new_snapshot.get("asks", []) if float(q) > 0}
                     snapshot = new_snapshot
                     bridge_started = time.monotonic()
                 except Exception:
@@ -1225,46 +1014,32 @@ def initialize_orderbook(symbol):
                     state = orderbook[symbol]
                     if not collector_state.get("depth_stream_connected", False):
                         return False
-
-                    while state["buffer"]:
-                        first_u = int(state["buffer"][0]["u"])
-                        if first_u <= snapshot_id:
-                            state["buffer"].popleft()
-                        else:
-                            break
+                    while state["buffer"] and int(state["buffer"][0]["u"]) <= snapshot_id:
+                        state["buffer"].popleft()
 
                     events = list(state["buffer"])
-                    bridge_mode = None
-                    sequence_error = None
-
+                    bridge_mode = sequence_error = None
                     if events:
                         first = events[0]
-                        first_U = int(first["U"])
-                        first_u = int(first["u"])
-                        first_pu = int(first["pu"]) if first.get("pu") is not None else None
-
-                        if first_U <= target_id <= first_u:
+                        fU, fu = int(first["U"]), int(first["u"])
+                        fpu = int(first["pu"]) if first.get("pu") is not None else None
+                        if fU <= target_id <= fu:
                             bridge_mode = "OVERLAP"
-                        elif first_pu == snapshot_id:
+                        elif fpu == snapshot_id:
                             bridge_mode = "PU_CONTINUITY"
-                        elif first_U > target_id:
+                        elif fU > target_id:
                             sequence_error = "FIRST_EVENT_PAST_SNAPSHOT"
 
                     if bridge_mode is not None:
-                        valid_events = []
-                        previous_u = snapshot_id
-
+                        valid_events, previous_u = [], snapshot_id
                         for idx, ev in enumerate(events):
-                            ev_U = int(ev["U"])
                             ev_u = int(ev["u"])
                             ev_pu = int(ev["pu"]) if ev.get("pu") is not None else None
-
                             if ev_u <= previous_u:
                                 continue
                             if idx > 0 and ev_pu is not None and ev_pu != previous_u:
                                 sequence_error = "SEQUENCE_GAP"
                                 break
-
                             valid_events.append(ev)
                             previous_u = ev_u
 
@@ -1273,29 +1048,15 @@ def initialize_orderbook(symbol):
                             state["asks"] = snapshot_asks.copy()
                             state["liquidity_lots"]["bid"].clear()
                             state["liquidity_lots"]["ask"].clear()
-
                             snap_time = now_ms()
                             for p, q in snapshot_bids.items():
-                                state["liquidity_lots"]["bid"][p].append({
-                                    "original_qty": q,
-                                    "remaining_qty": q,
-                                    "time": snap_time,
-                                    "origin": "snapshot",
-                                    "update_id": snapshot_id,
-                                })
+                                state["liquidity_lots"]["bid"][p].append({"original_qty": q, "remaining_qty": q, "time": snap_time, "origin": "snapshot", "update_id": snapshot_id})
                             for p, q in snapshot_asks.items():
-                                state["liquidity_lots"]["ask"][p].append({
-                                    "original_qty": q,
-                                    "remaining_qty": q,
-                                    "time": snap_time,
-                                    "origin": "snapshot",
-                                    "update_id": snapshot_id,
-                                })
+                                state["liquidity_lots"]["ask"][p].append({"original_qty": q, "remaining_qty": q, "time": snap_time, "origin": "snapshot", "update_id": snapshot_id})
 
                             state["last_update_id"] = snapshot_id
                             for ev in valid_events:
                                 apply_orderbook_event(symbol, ev)
-
                             state["last_update_id"] = previous_u
                             state["last_depth_update_id"] = previous_u
                             state["last_depth_event_time"] = now_ms()
@@ -1303,27 +1064,21 @@ def initialize_orderbook(symbol):
                             state["initialized"] = True
                             state["resyncing"] = False
                             state["sequence_errors"] = 0
-
                             return True
 
-                    if sequence_error is not None:
-                        restart_fresh = True
-                    elif (time.monotonic() - bridge_started) >= BRIDGE_TIMEOUT_SECONDS and events:
+                    if sequence_error is not None or ((time.monotonic() - bridge_started) >= 20.0 and events):
                         restart_fresh = True
 
                 if restart_fresh:
                     snapshot = None
                     time.sleep(0.5)
                     break
-
-                time.sleep(BRIDGE_CHECK_INTERVAL)
-
+                time.sleep(0.05)
     finally:
         restart_init = False
         with lock:
             state = orderbook[symbol]
             state["_init_worker_active"] = False
-
             if state.get("initialized", False):
                 state["resyncing"] = False
             elif collector_state.get("depth_stream_connected", False):
@@ -1331,30 +1086,21 @@ def initialize_orderbook(symbol):
                 restart_init = True
             else:
                 state["resyncing"] = False
-
         if restart_init:
-            threading.Thread(
-                target=initialize_orderbook,
-                args=(symbol,),
-                name=f"orderbook-init-{symbol}-retry",
-                daemon=True,
-            ).start()
+            threading.Thread(target=initialize_orderbook, args=(symbol,), daemon=True).start()
 
 
 def handle_depth_update(symbol, event):
     try:
-        event_first_id = int(event["U"])
         event_final_id = int(event["u"])
         event_previous_id = int(event["pu"]) if event.get("pu") is not None else None
     except Exception:
         return
 
     start_initializer = False
-
     with lock:
         state = orderbook[symbol]
         state["last_depth_event_time"] = now_ms()
-
         if not state["initialized"]:
             state["buffer"].append(event)
             if not state.get("_init_worker_active", False):
@@ -1362,15 +1108,7 @@ def handle_depth_update(symbol, event):
                 start_initializer = True
         else:
             previous_u = state.get("last_update_id")
-            if previous_u is None:
-                state["initialized"] = False
-                state["resyncing"] = True
-                state["buffer"].clear()
-                state["buffer"].append(event)
-                start_initializer = not state.get("_init_worker_active", False)
-            elif event_final_id <= int(previous_u):
-                return
-            elif event_previous_id is not None and event_previous_id != int(previous_u):
+            if previous_u is None or (event_previous_id is not None and event_previous_id != int(previous_u)):
                 state["sequence_errors"] += 1
                 state["resync_count"] += 1
                 state["initialized"] = False
@@ -1378,55 +1116,43 @@ def handle_depth_update(symbol, event):
                 state["buffer"].clear()
                 state["buffer"].append(event)
                 start_initializer = not state.get("_init_worker_active", False)
-            else:
+            elif event_final_id > int(previous_u):
                 apply_orderbook_event(symbol, event)
 
     if start_initializer:
-        threading.Thread(
-            target=initialize_orderbook,
-            args=(symbol,),
-            name=f"orderbook-init-{symbol}",
-            daemon=True,
-        ).start()
+        threading.Thread(target=initialize_orderbook, args=(symbol,), daemon=True).start()
+
 
 # ============================================================
-# VALUE AREA & CANDLE FINALIZATION
+# VALUE AREA, CANDLE FINALIZATION & TURSO PERSISTENCE
 # ============================================================
 
 def calculate_value_area(footprint, value_area_percent=0.70):
     if not footprint:
         return None, None, 0.0
-
     levels = sorted(footprint.values() if isinstance(footprint, dict) else footprint, key=lambda x: x["price"])
     total_volume = sum(level["volume"] for level in levels)
     if total_volume <= 0:
         return None, None, 0.0
-
     target_volume = total_volume * value_area_percent
     poc_index = max(range(len(levels)), key=lambda i: levels[i]["volume"])
     included = {poc_index}
     value_area_volume = levels[poc_index]["volume"]
-
-    lower = poc_index - 1
-    upper = poc_index + 1
-
+    lower, upper = poc_index - 1, poc_index + 1
     while value_area_volume < target_volume:
-        lower_vol = levels[lower]["volume"] if lower >= 0 else -1
-        upper_vol = levels[upper]["volume"] if upper < len(levels) else -1
-        if lower_vol < 0 and upper_vol < 0:
+        lv = levels[lower]["volume"] if lower >= 0 else -1
+        uv = levels[upper]["volume"] if upper < len(levels) else -1
+        if lv < 0 and uv < 0:
             break
-        if upper_vol >= lower_vol:
+        if uv >= lv:
             included.add(upper)
-            value_area_volume += upper_vol
+            value_area_volume += uv
             upper += 1
         else:
             included.add(lower)
-            value_area_volume += lower_vol
+            value_area_volume += lv
             lower -= 1
-
-    vah = max(levels[i]["price"] for i in included)
-    val = min(levels[i]["price"] for i in included)
-    return vah, val, value_area_volume
+    return max(levels[i]["price"] for i in included), min(levels[i]["price"] for i in included), value_area_volume
 
 
 def finalize_candle(candle):
@@ -1436,7 +1162,6 @@ def finalize_candle(candle):
     fp_raw = candle["footprint"]
     footprint = sorted(fp_raw.values() if isinstance(fp_raw, dict) else fp_raw, key=lambda x: x["price"])
     result["footprint"] = footprint
-
     if footprint:
         poc = max(footprint, key=lambda x: x["volume"])
         result["poc"] = poc["price"]
@@ -1444,7 +1169,6 @@ def finalize_candle(candle):
     else:
         result["poc"] = None
         result["poc_volume"] = 0.0
-
     vah, val, va_vol = calculate_value_area(footprint, 0.70)
     result["vah"] = vah
     result["val"] = val
@@ -1452,9 +1176,6 @@ def finalize_candle(candle):
     result["value_area_percent"] = 0.70
     return result
 
-# ============================================================
-# TURSO PERSISTENCE (STRICT 48-HOUR RETENTION)
-# ============================================================
 
 def save_candle_to_turso(candle):
     if not TURSO_DATABASE_URL or not TURSO_AUTH_TOKEN:
@@ -1462,8 +1183,6 @@ def save_candle_to_turso(candle):
     try:
         fp_raw = candle.get("footprint", {})
         fp_list = list(fp_raw.values()) if isinstance(fp_raw, dict) else fp_raw
-        footprint_json = json.dumps(fp_list, separators=(",", ":"))
-        
         sql = """
         INSERT OR REPLACE INTO candles (
             symbol, tf, time, open, high, low, close, delta, totalVol,
@@ -1476,7 +1195,7 @@ def save_candle_to_turso(candle):
             candle["volume"], candle["buy_volume"], candle["sell_volume"],
             candle["trades"], candle.get("poc"), candle.get("poc_volume"),
             candle.get("vah"), candle.get("val"), candle.get("value_area_volume"),
-            footprint_json,
+            json.dumps(fp_list, separators=(",", ":")),
         )
         turso_write_queue.put({"sql": sql, "args": args})
     except Exception as e:
@@ -1526,31 +1245,27 @@ def store_finished_candle(candle):
     global last_turso_cleanup
     if candle is None:
         return
-    symbol = candle["symbol"]
-    timeframe = candle["timeframe"]
+    symbol, timeframe = candle["symbol"], candle["timeframe"]
     finished = finalize_candle(candle)
     if finished is None:
         return
-
     with lock:
         candles[symbol][timeframe].append(finished)
         cutoff = (time.time() - ROLLING_SECONDS) * 1000
         while candles[symbol][timeframe] and candles[symbol][timeframe][0]["start"] < cutoff:
             candles[symbol][timeframe].popleft()
-
     ensure_turso_worker_started()
     save_candle_to_turso(finished)
-
     now = time.time()
     if now - last_turso_cleanup >= 300 and TURSO_DATABASE_URL and TURSO_AUTH_TOKEN:
         last_turso_cleanup = now
         turso_write_queue.put({"cleanup": True})
 
+
 # ============================================================
-# TRADE & MESSAGE ROUTER (100% DYNAMIC WHALE ORDERFLOW ENGINE)
+# TRADE, LIQUIDATIONS & SPOT/PERP COLLECTOR
 # ============================================================
 
-# Absolute Minimum Institutional Cluster Volume (Below this = 100% Retail / Bot Noise!)
 def process_trade(symbol, price, quantity, trade_time, is_buyer_maker):
     step = PRICE_STEP[symbol]
     price_level = round_price_to_step(price, step)
@@ -1558,11 +1273,11 @@ def process_trade(symbol, price, quantity, trade_time, is_buyer_maker):
     with lock:
         record_trade_for_execution_matching(symbol, price, quantity, trade_time, is_buyer_maker)
         rolling_lot_tracker[symbol] = (rolling_lot_tracker.get(symbol, 0.04) * 0.995) + (quantity * 0.005)
+        _update_5m_cvd(perp_flow, symbol, trade_time, -quantity if is_buyer_maker else quantity)
 
         for timeframe, seconds in TIMEFRAMES.items():
             start = floor_timestamp(trade_time, seconds)
             current = current_candles[symbol][timeframe]
-
             if current is None:
                 prev_list = candles[symbol][timeframe]
                 open_px = prev_list[-1]["close"] if prev_list and (start - prev_list[-1]["start"] == seconds * 1000) else price
@@ -1576,20 +1291,7 @@ def process_trade(symbol, price, quantity, trade_time, is_buyer_maker):
 
             add_trade_to_candle(current, price, quantity, is_buyer_maker, price_level)
 
-        last_trade[symbol] = {
-            "time": trade_time,
-            "price": price,
-            "quantity": quantity,
-        }
-
-    with paper_bot_lock:
-        if paper_bot_state.get("enabled") and paper_bot_state.get("symbol") == symbol:
-            for mode in ("scalp", "intraday"):
-                act = paper_bot_state.get(mode, {}).get("active")
-                if act and act.get("symbol") == symbol:
-                    b = paper_post_entry_bounds[mode]
-                    b["high"] = price if b["high"] is None else max(b["high"], price)
-                    b["low"] = price if b["low"] is None else min(b["low"], price)
+        last_trade[symbol] = {"time": trade_time, "price": price, "quantity": quantity}
 
 
 def handle_message(ws, message):
@@ -1601,6 +1303,16 @@ def handle_message(ws, message):
         payload = json.loads(message)
         data = payload.get("data", payload)
         if not isinstance(data, dict):
+            return
+
+        if data.get("e") == "forceOrder":
+            o = data.get("o") or {}
+            l_sym = str(o.get("s", "")).upper()
+            if l_sym in SYMBOLS:
+                l_px, l_q = float(o.get("p", 0)), float(o.get("q", 0))
+                l_type = "LONG" if str(o.get("S", "")).upper() == "SELL" else "SHORT"
+                with lock:
+                    liq_feed[l_sym].append({"ts": int(data.get("E", now_ms())), "type": l_type, "usd": l_px * l_q})
             return
 
         symbol = str(data.get("s", "")).upper()
@@ -1617,15 +1329,10 @@ def handle_message(ws, message):
         if event_type == "depthUpdate" or ("U" in data and "u" in data):
             handle_depth_update(symbol, data)
             return
-
         if event_type not in ("trade", "aggTrade"):
             return
 
-        price = float(data.get("p", 0))
-        quantity = float(data.get("q", 0))
-        trade_time = int(data.get("T", 0))
-        is_buyer_maker = bool(data.get("m", False))
-
+        price, quantity, trade_time = float(data.get("p", 0)), float(data.get("q", 0)), int(data.get("T", 0))
         if price <= 0 or quantity <= 0 or trade_time <= 0:
             with lock:
                 collector_state["invalid_message_count"] += 1
@@ -1633,22 +1340,17 @@ def handle_message(ws, message):
 
         with lock:
             collector_state["trade_message_count"] += 1
-
-        process_trade(symbol, price, quantity, trade_time, is_buyer_maker)
+        process_trade(symbol, price, quantity, trade_time, bool(data.get("m", False)))
 
     except Exception as exc:
         with lock:
             collector_state["invalid_message_count"] += 1
             collector_state["error"] = str(exc)
 
-# ============================================================
-# LIGHTWEIGHT MULTIPLEXED COLLECTOR
-# ============================================================
 
 def collector_loop():
-    trade_streams = [f"{s.lower()}@aggTrade" for s in SYMBOLS]
+    trade_streams = [f"{s.lower()}@aggTrade" for s in SYMBOLS] + [f"{s.lower()}@forceOrder" for s in SYMBOLS]
     depth_streams = [f"{s.lower()}@depth@100ms" for s in SYMBOLS]
-
     trade_url = f"wss://fstream.binance.com/market/stream?streams={'/'.join(trade_streams)}"
     depth_url = f"wss://fstream.binance.com/public/stream?streams={'/'.join(depth_streams)}"
 
@@ -1660,19 +1362,13 @@ def collector_loop():
         t_ok = collector_state["trade_stream_connected"]
         d_ok = collector_state["depth_stream_connected"]
         collector_state["connected"] = d_ok
-        if t_ok and d_ok:
-            collector_state["status"] = "connected"
-        elif t_ok or d_ok:
-            collector_state["status"] = "partial"
-        else:
-            collector_state["status"] = "connecting"
+        collector_state["status"] = "connected" if (t_ok and d_ok) else ("partial" if (t_ok or d_ok) else "connecting")
 
     def run_multiplexed_stream(role, url):
         is_depth = (role == "depth")
         err_key = "depth_stream_error" if is_depth else "trade_stream_error"
         conn_key = "depth_stream_connected" if is_depth else "trade_stream_connected"
         reconnect_delay = 5
-
         while True:
             started_at = time.time()
             opened = False
@@ -1687,25 +1383,8 @@ def collector_loop():
                     collector_state["error"] = None
                     update_status()
 
-            def on_message(ws, message):
-                handle_message(ws, message)
-
-            def on_error(ws, error):
-                with lock:
-                    collector_state[err_key] = str(error)
-                    collector_state["error"] = str(error)
-
-            def on_close(ws, code, msg):
-                pass
-
             try:
-                ws = websocket.WebSocketApp(
-                    url,
-                    on_open=on_open,
-                    on_message=on_message,
-                    on_error=on_error,
-                    on_close=on_close,
-                )
+                ws = websocket.WebSocketApp(url, on_open=on_open, on_message=handle_message)
                 ws.run_forever(ping_interval=0, ping_timeout=None)
             except Exception as exc:
                 with lock:
@@ -1725,12 +1404,34 @@ def collector_loop():
                             st["liquidity_lots"]["ask"].clear()
                             st["buffer"].clear()
                     update_status()
-
             if time.time() - started_at >= 60:
                 reconnect_delay = 5
             time.sleep(reconnect_delay)
             reconnect_delay = min(reconnect_delay * 2, 60)
 
+    def run_spot_stream():
+        s_url = f"wss://data-stream.binance.vision/stream?streams={'/'.join(f'{s.lower()}@aggTrade' for s in SYMBOLS)}"
+
+        def on_spot_msg(ws, msg):
+            try:
+                d = json.loads(msg).get("data", {})
+                sym = str(d.get("s", "")).upper()
+                if sym in SYMBOLS and d.get("e") in ("trade", "aggTrade"):
+                    px, qty, tt = float(d.get("p", 0)), float(d.get("q", 0)), int(d.get("T", 0))
+                    if px > 0 and qty > 0:
+                        with lock:
+                            _update_5m_cvd(spot_flow, sym, tt, -qty if d.get("m") else qty, px)
+            except Exception:
+                pass
+
+        while True:
+            try:
+                websocket.WebSocketApp(s_url, on_message=on_spot_msg).run_forever(ping_interval=20, ping_timeout=10)
+            except Exception:
+                pass
+            time.sleep(5)
+
+    threading.Thread(target=run_spot_stream, name="binance-spot", daemon=True).start()
     t1 = threading.Thread(target=run_multiplexed_stream, args=("trade", trade_url), name="binance-trades", daemon=True)
     t2 = threading.Thread(target=run_multiplexed_stream, args=("depth", depth_url), name="binance-depths", daemon=True)
     t1.start()
@@ -1747,20 +1448,16 @@ def ensure_collector_started():
         if collector_thread is not None and collector_thread.is_alive():
             return
         ensure_turso_worker_started()
-        collector_thread = threading.Thread(
-            target=collector_loop,
-            name="binance-trade-collector",
-            daemon=True,
-        )
+        collector_thread = threading.Thread(target=collector_loop, name="binance-trade-collector", daemon=True)
         collector_thread.start()
 
 
 @app.before_request
 def before_request():
     ensure_collector_started()
-
+    
 # ============================================================
-# ROUTES & UI
+# ROUTES & UI (CLEAN V6 — ZERO PAPER BOT, ZERO BLOAT)
 # ============================================================
 
 @app.route("/")
@@ -1770,7 +1467,7 @@ def home():
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
-<title>SA Institutional Footprint & Pulling-Delta Engine V5.0</title>
+<title>SA Institutional Footprint & Pulling-Delta Engine V6.0</title>
 <style>
     * { box-sizing: border-box; margin: 0; padding: 0; user-select: none; -webkit-user-select: none; }
     html, body {
@@ -1787,26 +1484,11 @@ def home():
         touch-action: none;
     }
     @media (max-width: 768px) {
-        .decision-bar {
-            padding: 2px 6px !important;
-            gap: 3px !important;
-        }
-        .bench-box, .smt-box {
-            font-size: 9.5px !important;
-            padding: 2px 5px !important;
-        }
-        .verdict-box {
-            flex: 1 1 100% !important;
-            padding: 2px 6px !important;
-            font-size: 9.5px !important;
-            line-height: 1.2 !important;
-        }
-        #masterVerdictTitle {
-            font-size: 10px !important;
-        }
-        #masterVerdictReasons {
-            font-size: 9px !important;
-        }
+        .decision-bar { padding: 2px 6px !important; gap: 3px !important; }
+        .bench-box, .smt-box { font-size: 9.5px !important; padding: 2px 5px !important; }
+        .verdict-box { flex: 1 1 100% !important; padding: 2px 6px !important; font-size: 9.5px !important; line-height: 1.2 !important; }
+        #masterVerdictTitle { font-size: 10px !important; }
+        #masterVerdictReasons { font-size: 9px !important; }
     }
     .topbar {
         min-height: 38px;
@@ -1823,14 +1505,8 @@ def home():
         scrollbar-color: #2962ff #11151f;
         flex-shrink: 0;
     }
-    .topbar::-webkit-scrollbar {
-        height: 4px;
-    }
-    .topbar::-webkit-scrollbar-thumb {
-        background: #2962ff;
-        border-radius: 2px;
-    }
-
+    .topbar::-webkit-scrollbar { height: 4px; }
+    .topbar::-webkit-scrollbar-thumb { background: #2962ff; border-radius: 2px; }
     .decision-bar {
         min-height: 34px;
         background: #0d111a;
@@ -1902,7 +1578,6 @@ def home():
     .live-px { font-size: 13px; font-weight: bold; padding: 2px 6px; background: #1a2030; border-radius: 3px; }
     #wrap { flex: 1 1 auto; min-height: 0; width: 100%; position: relative; overflow: hidden; background: #090b10; touch-action: none; }
     canvas { display: block; touch-action: none; }
-
     .dom-slide-tab {
         position: absolute;
         top: 50%;
@@ -1924,7 +1599,6 @@ def home():
         transition: right 0.15s ease, background 0.15s ease;
     }
     .dom-slide-tab:hover { background: #00e5ff; color: #000; }
-
     #ruleModal, #aiModal {
         display: none;
         position: fixed;
@@ -1978,7 +1652,7 @@ def home():
 <body>
 
 <div class="topbar">
-    <span class="brand">⚡ SA V5.0</span>
+    <span class="brand">⚡ SA V6.0</span>
     <select id="symSel" onchange="setSym(this.value)">
         <option value="BTCUSDT" selected>BTCUSDT</option>
         <option value="ETHUSDT">ETHUSDT</option>
@@ -2023,11 +1697,10 @@ def home():
     <button class="btn" onclick="toggleMeter()" style="background:#7c4dff;color:#fff;border-color:#b388ff;font-weight:bold;">📊 METER</button>
     <button class="btn" onclick="toggleAI()" style="background:#00bfa5;color:#000;border-color:#00e5ff;font-weight:bold;">🤖 AI MENTOR</button>
     <button class="btn" onclick="toggleRules()" style="border-color:#ffeb3b;color:#ffeb3b;font-weight:bold;">📖 RULES</button>
-    <button class="btn" id="paperTopBtn" onclick="togglePaperModal()" style="background:#ff6d00;color:#000;border-color:#ffd740;font-weight:bold;">🎯 AUTO $10</button>
 
     <div class="legend">
-        <span class="lg" style="background:#00e5ff;color:#000;">🧊B-HELD(&ge;58%)</span>
-        <span class="lg" style="background:#ff9100;color:#000;">🧊A-CAP(&ge;58%)</span>
+        <span class="lg" style="background:#00e5ff;color:#000;">🧊B-HELD/ICE</span>
+        <span class="lg" style="background:#ff9100;color:#000;">🧊A-CAP/ICE</span>
         <span class="lg" style="background:#ff4081;color:#fff;">🎭10s WALL P&Delta;</span>
         <span class="lg" style="background:#00e676;color:#000;">⚡ms&Delta; FLOW</span>
         <span class="lg" style="background:#ffeb3b;color:#000;">🟡 nPOC</span>
@@ -2053,8 +1726,8 @@ def home():
     </div>
     <div class="smt-box" id="smtRadarBox">🔗 SMT: SCANNING...</div>
     <div class="verdict-box" id="masterVerdictBox">
-        <span id="masterVerdictTitle" style="font-weight:bold;font-size:11px;">SCANNING MACRO MARKET ORDERFLOW...</span>
-        <span id="masterVerdictReasons" style="font-size:10px;font-weight:normal;color:#cfd8dc;">Calculating structure...</span>
+        <span id="masterVerdictTitle" style="font-weight:bold;font-size:11px;">SCANNING 4-PILLAR + SPOT/PERP ORDERFLOW...</span>
+        <span id="masterVerdictReasons" style="font-size:10px;font-weight:normal;color:#cfd8dc;"></span>
     </div>
 </div>
 
@@ -2065,265 +1738,53 @@ def home():
 
 <div id="aiModal">
     <div style="display:flex; justify-content:space-between; align-items:center; border-bottom:1px solid #00e5ff; padding-bottom:8px; margin-bottom:10px; position:sticky; top:0; background:#0b0e16; z-index:2;">
-        <b style="color:#00e5ff; font-size:14px;">🤖 SA ENGINE + TRADINGVIEW AI MENTOR (Powered by GEMINI_API_KEY)</b>
+        <b style="color:#00e5ff; font-size:14px;">🤖 SA V6 AI MENTOR (Pure Gemini + ForexFactory IST + Spot/Perp + Liq)</b>
         <button class="btn" onclick="toggleAI()" style="background:#ff1744;color:#fff;border:none;padding:4px 12px;font-weight:bold;">✕ CLOSE</button>
     </div>
     <div style="font-size:11px; color:#b0bec5; margin-bottom:8px;">
-        Apna TradingView structure/observation niche likh (jaise: <i>"5m low sweep hua hai aur FVG par hai, Long lu ya wait karu?"</i>) ya seedha Quick Button daba. AI tere SA Engine ke live DOM, Absorptions, 10s Pulls, ms&Delta; aur UB/nPOC magnets ko tere view se mila kar sachcha jawab dega:
+        Quick Button daba kar 4-Pillar + News audit le, ya niche apna koi bhi sawal likh (chart, news, upcoming events) — seedha Hinglish jawab milega:
     </div>
     <div style="display:flex; gap:6px; flex-wrap:wrap; margin-bottom:6px;">
         <button class="btn" style="background:#1e88e5;color:#fff;border:none;padding:5px 10px;" onclick="askAI('Abhi live SA Engine data ke hisab se Scalp aur Intraday dono ka exact trade decision bata: Buying Ready hai, Selling Ready hai, ya Wait karna hai aur kyu?')">🔍 Verify Live Setup (Scalp + Intraday)</button>
-        <button class="btn" style="background:#00897b;color:#fff;border:none;padding:5px 10px;" onclick="askAI('Main LONG trade dekh raha hu. Check karke bata ki humara DOM, Bid Absorption, 10s Pulling Delta, msDelta aur UB/nPOC magnets Long ko support kar rahe hain ya koi trap hai?')">🟢 Check LONG Alignment</button>
-        <button class="btn" style="background:#e53935;color:#fff;border:none;padding:5px 10px;" onclick="askAI('Main SHORT trade dekh raha hu. Check karke bata ki humara DOM, Ask Absorption, 10s Pulling Delta, msDelta aur UB/nPOC magnets Short ko support kar rahe hain ya koi trap hai?')">🔴 Check SHORT Alignment</button>
+        <button class="btn" style="background:#00897b;color:#fff;border:none;padding:5px 10px;" onclick="askAI('Main LONG trade dekh raha hu. Check karke bata ki humara DOM, Bid Absorption, Spot vs Perp, 10s Pulling Delta aur UB/nPOC magnets Long ko support kar rahe hain ya koi trap hai?')">🟢 Check LONG Alignment</button>
+        <button class="btn" style="background:#e53935;color:#fff;border:none;padding:5px 10px;" onclick="askAI('Main SHORT trade dekh raha hu. Check karke bata ki humara DOM, Ask Absorption, Spot vs Perp, 10s Pulling Delta aur UB/nPOC magnets Short ko support kar rahe hain ya koi trap hai?')">🔴 Check SHORT Alignment</button>
     </div>
     <div style="display:flex; gap:6px;">
-        <input type="text" id="aiUserPrompt" class="ai-input" placeholder="Yahan likh: TradingView par kya dikh raha hai ya kya poochna hai..." onkeydown="if(event.key==='Enter') askAI()">
+        <input type="text" id="aiUserPrompt" class="ai-input" placeholder="Yahan likh: koi bhi chart sawal ya live news/event..." onkeydown="if(event.key==='Enter') askAI()">
         <button class="btn" onclick="askAI()" style="background:#00e676;color:#000;font-weight:bold;padding:6px 16px;margin-top:6px;">🚀 ASK AI</button>
     </div>
-    <div class="ai-reply-box" id="aiReplyBox">🤖 Ready! Upar koi button daba ya apna TradingView observation likh kar ASK AI par click kar.</div>
+    <div class="ai-reply-box" id="aiReplyBox">🤖 Ready! Upar koi button daba ya apna sawal likh kar ASK AI par click kar.</div>
 </div>
 
 <div id="ruleModal">
     <div style="display:flex; justify-content:space-between; align-items:center; border-bottom:1px solid #00e5ff; padding-bottom:8px; margin-bottom:12px; position:sticky; top:0; background:#0b0e16; z-index:2;">
-        <b style="color:#00e5ff; font-size:14px;">⚡ SA 4-PILLAR UNIFIED ORDERFLOW ENGINE — MASTER RULEBOOK</b>
+        <b style="color:#00e5ff; font-size:14px;">⚡ SA V6 UNIFIED ORDERFLOW ENGINE — MASTER RULEBOOK</b>
         <button class="btn" onclick="toggleRules()" style="background:#ff1744;color:#fff;border:none;padding:4px 12px;font-weight:bold;">✕ CLOSE</button>
     </div>
-
     <div class="rule-sec" style="border-color:#00e676;">
         <h4 style="color:#00e676;">1. STRICT COLOR CODE (ZERO CONFUSION)</h4>
-        • <b style="color:#00e676;">🟢 GREEN (#00e676):</b> ONLY for <b>CONFIRMED REAL UPTREND / REAL BULL REVERSAL</b>.<br>
-        • <b style="color:#ff1744;">🔴 RED (#ff1744):</b> ONLY for <b>CONFIRMED REAL DOWNTREND / REAL BEAR REVERSAL</b>.<br>
-        • <b style="color:#ffab00;">🟡 AMBER / GOLD (#ffab00):</b> For <b>FAKE PUMP (BULL TRAP)</b>, <b>FAKE DUMP (SHORT TRAP)</b>, and <b>BALANCE / WAIT</b>. Traps NEVER show Green or Red!<br>
-        • <b style="color:#00e5ff;">🔵 CYAN / 🟠 ORANGE:</b> Active Trend Pullback (Temporary Halt — Hold Trend until Origin/Value breaks).
+        • <b style="color:#00e676;">🟢 GREEN:</b> ONLY for <b>CONFIRMED REAL UPTREND / REAL BULL REVERSAL</b>.<br>
+        • <b style="color:#ff1744;">🔴 RED:</b> ONLY for <b>CONFIRMED REAL DOWNTREND / REAL BEAR REVERSAL</b>.<br>
+        • <b style="color:#ffab00;">🟡 AMBER:</b> For <b>FAKE PUMP (BULL TRAP)</b>, <b>FAKE DUMP (SHORT TRAP)</b>, and <b>BALANCE / WAIT</b>.<br>
+        • <b style="color:#00e5ff;">🔵 CYAN / 🟠 ORANGE:</b> Active Trend Pullback (Hold Trend until Origin/Value breaks).
     </div>
-
     <div class="rule-sec" style="border-color:#00e5ff;">
-        <h4 style="color:#00e5ff;">2. PILLAR 1 — TREND &amp; VALUE MIGRATION (POC + VAH/VAL + VOLUME)</h4>
-        • Tracks <b>POC stepping up/down</b> and <b>Value Area (VAH/VAL)</b> across recent candles.<br>
-        • Price holding above rising POC/VAL with healthy RVOL = <b>Uptrend Intact</b>. Price below falling POC/VAH = <b>Downtrend Intact</b>.<br>
-        • Flat POC + Price stuck inside VAH-VAL = <b>Value Balance (No Trend — Wait Breakout)</b>.
-    </div>
-
-    <div class="rule-sec" style="border-color:#ffd700;">
-        <h4 style="color:#ffd700;">3. PILLAR 2 — FUEL CHECK: REAL MOVE vs FAKE MOVE (OI + CVD)</h4>
-        • <b>Real Move:</b> Price Up + <code>CVD(+)</code> + <code>OI(+) Building</code> (Fresh institutional longs) OR Price Down + <code>CVD(&minus;)</code> + <code>OI(+) Building</code> (Fresh shorts).<br>
-        • <b>Fake Move / Trap:</b> Price pumping while <code>OI(&minus;)</code> is unwinding (Short Covering) OR dumping while <code>OI(&minus;)</code> is unwinding (Long Unwind) &rarr; Flagged as <b>🟡 FAKE PUMP / FAKE DUMP</b>!
-    </div>
-
-    <div class="rule-sec" style="border-color:#ff4081;">
-        <h4 style="color:#ff4081;">4. PILLAR 3 — LIVE INTENT (DOM + &ge;10s BID/ASK PULLED)</h4>
-        • <b>Ask Pulled (<code>10sP&Delta; &lt; 0</code>) + Price Up:</b> Makers cleared resistance &rarr; <b>Bullish Vacuum</b>.<br>
-        • <b>Bid Pulled (<code>10sP&Delta; &gt; 0</code>) + Price Down:</b> Makers removed support &rarr; <b>Bearish Vacuum</b>.<br>
-        • <b>Trap Intent:</b> Price rising while Bids are being pulled below = <b>Fake Pump Trap</b>!
-    </div>
-
-    <div class="rule-sec" style="border-color:#b388ff;">
-        <h4 style="color:#b388ff;">5. PILLAR 4 — TURN / EXIT WALLS (BID-HELD / ASK-CAP &amp; BROKEN WALLS)</h4>
-        • <b>✅ BID-HELD / ✅ ASK-CAP:</b> Strict extreme (32% zone, &ge;65% dominance, heavy volume) passive absorption wall holding price. Acts as <b>Trend Origin / Stop-Loss</b>.<br>
-        • <b>🔥 SWP-RCLM / 🔥 SWP-REJ:</b> Stop-hunt sweep + immediate reclaim of an institutional wall.<br>
-        • <b>💔 BRK-BID / 💔 BRK-ASK:</b> Wall liquidated on candle close &rarr; Fuel for continuation in breakout direction.
+        <h4 style="color:#00e5ff;">2. SPOT vs PERP CVD + LIVE LIQUIDATIONS + ICEBERGS</h4>
+        • <b>Spot vs Perp Divergence:</b> Perp pump kare par Spot CVD negative ho = <b>⚠️ FAKE PUMP / BULL TRAP</b>.<br>
+        • <b>Live Iceberg (🧊) &amp; Pre-Close Absorption (⏳ABS):</b> Candle close se pehle hi real-time wall reload aur absorption pakadta hai.<br>
+        • <b>Liquidations (💥L/S):</b> 3-minute rolling Long/Short liquidation flush real reversal confirm karta hai.
     </div>
 </div>
 
 <div id="meterModal" style="display:none; position:fixed; inset:36px 4%; background:rgba(11,14,22,0.98); border:1px solid #b388ff; border-radius:6px; z-index:999; padding:14px 18px; overflow-y:auto; color:#d1d4dc; font-size:12px; line-height:1.55; box-shadow:0 12px 40px #000; touch-action:pan-y;">
     <div style="display:flex; justify-content:space-between; align-items:center; border-bottom:1px solid #b388ff; padding-bottom:8px; margin-bottom:12px; position:sticky; top:0; background:#0b0e16; z-index:2;">
-        <b style="color:#b388ff; font-size:14px;">📊 LIVE PARAMETER CONFLUENCE METER (🟢 BULLISH vs 🔴 BEARISH vs ⚪ NEUTRAL)</b>
+        <b style="color:#b388ff; font-size:14px;">📊 LIVE PARAMETER CONFLUENCE METER</b>
         <button class="btn" onclick="toggleMeter()" style="background:#ff1744;color:#fff;border:none;padding:4px 12px;font-weight:bold;">✕ CLOSE</button>
     </div>
     <div id="meterModalBody" style="display:grid; grid-template-columns:repeat(auto-fit, minmax(300px, 1fr)); gap:12px;">
         Loading live parameters...
     </div>
 </div>
-
-<!-- ==================== START DEMO BOT UI ==================== -->
-<div id="paperModal" style="display:none; position:fixed; inset:36px 3%; background:rgba(11,14,22,0.98); border:1px solid #ffd740; border-radius:6px; z-index:999; padding:14px 18px; overflow-y:auto; color:#d1d4dc; font-size:12px; line-height:1.5; box-shadow:0 12px 40px #000; touch-action:pan-y;">
-    <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px; border-bottom:1px solid #ffd740; padding-bottom:8px; margin-bottom:12px; position:sticky; top:0; background:#0b0e16; z-index:2;">
-        <b style="color:#ffd740; font-size:14px;">🎯 24/7 SERVER-SIDE $10 AUTO-TESTER (TREND-LOCKED &amp; TICK VERIFIED)</b>
-        <div style="display:flex; gap:6px; align-items:center; flex-wrap:wrap;">
-            <select id="pBotSym" onchange="updatePaperConfig()" style="background:#1a2030;color:#00e5ff;border:1px solid #00e5ff;">
-                <option value="BTCUSDT">Test: BTCUSDT</option>
-                <option value="ETHUSDT">Test: ETHUSDT</option>
-                <option value="SOLUSDT">Test: SOLUSDT</option>
-                <option value="XRPUSDT">Test: XRPUSDT</option>
-            </select>
-            <select id="pBotTf" onchange="updatePaperConfig()" style="background:#1a2030;color:#00e5ff;border:1px solid #00e5ff;">
-                <option value="1m">Scalp TF: 1m</option>
-                <option value="3m">Scalp TF: 3m</option>
-                <option value="5m" selected>Scalp TF: 5m</option>
-                <option value="15m">Scalp TF: 15m</option>
-            </select>
-            <select id="pBotLev" onchange="updatePaperConfig()" style="background:#1a2030;color:#ffd740;border:1px solid #ffd740;">
-                <option value="5">Lev: 5x ($50)</option>
-                <option value="10" selected>Lev: 10x ($100)</option>
-                <option value="20">Lev: 20x ($200)</option>
-            </select>
-            <button class="btn" id="pBotToggleBtn" onclick="togglePaperBotPower()" style="background:#00e676;color:#000;font-weight:bold;">🟢 BOT: ON</button>
-            <button class="btn" onclick="resetPaperBot()" style="background:#37474f;color:#fff;">🔄 RESET $10</button>
-            <button class="btn" onclick="togglePaperModal()" style="background:#ff1744;color:#fff;border:none;padding:4px 12px;font-weight:bold;">✕ CLOSE</button>
-        </div>
-    </div>
-    <div id="paperModalBody" style="display:grid; grid-template-columns:repeat(auto-fit, minmax(320px, 1fr)); gap:12px;">
-        Loading 24/7 Server Bot Status...
-    </div>
-</div>
-
-<script>
-function togglePaperModal() {
-    const m = document.getElementById('paperModal');
-    m.style.display = (m.style.display === 'block') ? 'none' : 'block';
-    if (m.style.display === 'block') fetchPaperStatus();
-}
-
-async function fetchPaperStatus() {
-    try {
-        const res = await fetch('/api/paper-status');
-        const d = await res.json();
-        if (d.status !== 'ok') return;
-        const st = d.data;
-
-        const topBtn = document.getElementById('paperTopBtn');
-        if (topBtn) {
-            const sAct = st.scalp.active ? '1' : '0';
-            const iAct = st.intraday.active ? '1' : '0';
-            const pwr = st.enabled ? '🟢' : '⏸️';
-            topBtn.innerText = `${pwr} $10 BOT: $${st.scalp.balance.toFixed(1)}/$${st.intraday.balance.toFixed(1)} [${sAct}|${iAct}]`;
-        }
-
-        const pwrBtn = document.getElementById('pBotToggleBtn');
-        if (pwrBtn) {
-            pwrBtn.innerText = st.enabled ? '🟢 BOT: ON (24/7)' : '🔴 BOT: OFF';
-            pwrBtn.style.background = st.enabled ? '#00e676' : '#ff5252';
-            pwrBtn.style.color = st.enabled ? '#000' : '#fff';
-        }
-        document.getElementById('pBotSym').value = st.symbol || 'BTCUSDT';
-        document.getElementById('pBotTf').value = st.tf || '5m';
-        document.getElementById('pBotLev').value = String(st.leverage || 10);
-
-        const m = document.getElementById('paperModal');
-        if (m && m.style.display === 'block') {
-            renderServerPaperUI(st);
-        }
-    } catch (e) {}
-}
-
-async function togglePaperBotPower() {
-    await fetch('/api/paper-action', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ action: 'toggle' })
-    });
-    fetchPaperStatus();
-}
-
-async function updatePaperConfig() {
-    const sym = document.getElementById('pBotSym').value;
-    const tfVal = document.getElementById('pBotTf').value;
-    const lev = parseInt(document.getElementById('pBotLev').value, 10) || 10;
-    await fetch('/api/paper-action', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ action: 'config', symbol: sym, tf: tfVal, leverage: lev })
-    });
-    fetchPaperStatus();
-}
-
-async function resetPaperBot() {
-    await fetch('/api/paper-action', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ action: 'reset' })
-    });
-    fetchPaperStatus();
-}
-
-async function closeServerPaperTrade(mode) {
-    await fetch('/api/paper-action', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ action: 'close', mode })
-    });
-    fetchPaperStatus();
-}
-
-function renderServerPaperUI(st) {
-    const livePx = st.live_price || 0;
-    const buildBook = (title, mode, book, col) => {
-        const tpHits = book.wins || 0;
-        const slHits = book.losses || 0;
-        const beHits = book.be_count || 0;
-        const tot = tpHits + slHits + beHits;
-        const wr = (tpHits + slHits) > 0 ? Math.round((tpHits / (tpHits + slHits)) * 100) : 0;
-        const diff = book.balance - 10.0;
-        const pct = ((diff / 10.0) * 100).toFixed(1);
-
-        let actBox = `<div style="background:#0f1420;border:1px dashed #37474f;padding:8px;border-radius:4px;color:#90a4ae;margin:8px 0;">⏳ Scanning Live Orderflow on Server... (No Open Trade)</div>`;
-        if (book.active) {
-            const p = book.active;
-            const cur = livePx || p.entry;
-            const notional = p.margin * p.leverage;
-            const move = p.side === 'LONG' ? ((cur - p.entry) / p.entry) : ((p.entry - cur) / p.entry);
-            const uPnl = (notional * move) - (notional * 0.0012);
-            const uCol = uPnl >= 0 ? '#00e676' : '#ff5252';
-            const sCol = p.side === 'LONG' ? '#00e676' : '#ff5252';
-
-            actBox = `
-                <div style="background:#0e1726;border:1px solid ${sCol};padding:8px;border-radius:4px;margin:8px 0;">
-                    <div style="display:flex;justify-content:space-between;align-items:center;">
-                        <b style="color:${sCol};">🔥 ACTIVE ${p.side} (${p.symbol} ${p.tf}) @ ${p.leverage}x</b>
-                        <button class="btn" onclick="closeServerPaperTrade('${mode}')" style="background:#ff1744;color:#fff;font-size:10px;padding:2px 6px;">Close Now</button>
-                    </div>
-                    <div style="margin-top:4px;font-size:11px;">
-                        Entry: <b>${p.entry}</b> | 🎯 TP: <b style="color:#00e676;">${p.tp}</b> | 🛑 SL: <b style="color:#ff5252;">${p.sl}</b>
-                    </div>
-                    <div style="margin-top:4px;display:flex;justify-content:space-between;font-size:11px;">
-                        <span>Signal: <code style="color:#ffeb3b;">${p.reason}</code></span>
-                        <b style="color:${uCol};font-size:12px;">Live PnL: ${uPnl >= 0 ? '+' : ''}$${uPnl.toFixed(3)}</b>
-                    </div>
-                </div>`;
-        }
-
-        const logs = (book.history || []).length === 0
-            ? `<div style="color:#607d8b;font-size:11px;">No closed trades yet.</div>`
-            : book.history.map(h => {
-                const c = h.pnl >= 0 ? '#00e676' : '#ff5252';
-                return `<div style="display:flex;justify-content:space-between;border-bottom:1px solid #1c2436;padding:4px 0;font-size:10.5px;">
-                    <span>[${h.time}] <b>${h.side}</b> ${h.symbol}(${h.tf}) ${h.entry}➔${h.exit}</span>
-                    <span>${h.outcome} <b style="color:${c};">${h.pnl >= 0 ? '+' : ''}$${Number(h.pnl).toFixed(3)}</b></span>
-                </div>`;
-            }).join('');
-
-        return `
-            <div class="rule-sec" style="border-color:${col};">
-                <h4 style="color:${col};display:flex;justify-content:space-between;">
-                    <span>${title}</span>
-                    <span>Wallet: <b style="color:#fff;">$${book.balance.toFixed(2)}</b> (${diff >= 0 ? '+' : ''}${pct}%)</span>
-                </h4>
-                <div style="display:flex;gap:10px;flex-wrap:wrap;background:#0d111a;padding:6px 10px;border-radius:4px;font-size:11px;">
-                    <span>Trades: <b>${tot}</b></span>
-                    <span style="color:#00e676;">TP/Trail Wins: <b>${tpHits}</b></span>
-                    <span style="color:#00e5ff;">BE Locks: <b>${beHits}</b></span>
-                    <span style="color:#ff5252;">SL Hits: <b>${slHits}</b></span>
-                    <span style="color:#ffd740;">True Win Rate: <b>${wr}%</b></span>
-                </div>
-                ${actBox}
-                <div style="margin-top:6px;font-weight:bold;color:#90a4ae;font-size:11px;">📜 24H Trade Log (0.12% Fee+Slippage Deducted):</div>
-                <div style="max-height:210px;overflow-y:auto;margin-top:4px;">${logs}</div>
-            </div>`;
-    };
-
-    document.getElementById('paperModalBody').innerHTML =
-        buildBook('⚡ SCALP 24/7 BOT ($10 CAPITAL)', 'scalp', st.scalp, '#00e5ff') +
-        buildBook('🌊 INTRADAY 24/7 BOT ($10 CAPITAL)', 'intraday', st.intraday, '#e040fb');
-}
-
-setInterval(() => {
-    if (document.hidden) return;
-    const m = document.getElementById('paperModal');
-    if (m && m.style.display === 'block') fetchPaperStatus();
-}, 12000);
-
-</script>
-<!-- ==================== END DEMO BOT UI ==================== -->
 
 <script>
 const wrap = document.getElementById('wrap');
@@ -2332,43 +1793,27 @@ const ctx = cv.getContext('2d', { alpha: false });
 const slideTab = document.getElementById('domSlideTab');
 const ruleModal = document.getElementById('ruleModal');
 const aiModal = document.getElementById('aiModal');
+const meterModal = document.getElementById('meterModal');
 let latestEngineSummary = {};
 
-function toggleRules() {
-    ruleModal.style.display = (ruleModal.style.display === 'block') ? 'none' : 'block';
-}
-function toggleAI() {
-    aiModal.style.display = (aiModal.style.display === 'block') ? 'none' : 'block';
-}
-const meterModal = document.getElementById('meterModal');
-function toggleMeter() {
-    meterModal.style.display = (meterModal.style.display === 'block') ? 'none' : 'block';
-    needsRender = true;
-}
+function toggleRules() { ruleModal.style.display = (ruleModal.style.display === 'block') ? 'none' : 'block'; }
+function toggleAI() { aiModal.style.display = (aiModal.style.display === 'block') ? 'none' : 'block'; }
+function toggleMeter() { meterModal.style.display = (meterModal.style.display === 'block') ? 'none' : 'block'; needsRender = true; }
 
 async function askAI(customPrompt) {
     const inp = document.getElementById('aiUserPrompt');
     const q = customPrompt || inp.value.trim();
     if (!q) return;
     const box = document.getElementById('aiReplyBox');
-    box.innerText = '🧠 AI Mentor analyzing live SA Engine DOM, Absorptions, 10s Pulls & Magnets...';
+    box.innerText = '🧠 AI Mentor analyzing live V6 Orderflow, Spot/Perp, Liquidations & ForexFactory News...';
     try {
         const res = await fetch('/api/ai-mentor', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-                symbol,
-                timeframe: tf,
-                question: q,
-                engine_data: latestEngineSummary
-            })
+            body: JSON.stringify({ symbol, timeframe: tf, question: q, engine_data: latestEngineSummary })
         });
         const data = await res.json();
-        if (data.status === 'ok') {
-            box.innerText = data.reply;
-        } else {
-            box.innerText = '⚠️ AI Error: ' + (data.message || 'Check GEMINI_API_KEY in Render Environment.');
-        }
+        box.innerText = data.status === 'ok' ? data.reply : ('⚠️ AI Error: ' + (data.message || 'Check GEMINI_API_KEY.'));
     } catch (e) {
         box.innerText = '⚠️ Network error connecting to AI Mentor: ' + e.message;
     }
@@ -2389,15 +1834,8 @@ let rawStep = STEP_MAP[symbol] || 1.0;
 let isMobile = window.innerWidth < 768;
 let showDOM = false;
 let candleW = isMobile ? 185 : 265;
-let panX = 0;
-let minP = null;
-let maxP = null;
-let domScrollRows = 0;
-
-let dragMode = null;
-let lastX = 0, lastY = 0;
-let curX = -1, curY = -1;
-let pinchDist = null;
+let panX = 0, minP = null, maxP = null, domScrollRows = 0;
+let dragMode = null, lastX = 0, lastY = 0, curX = -1, curY = -1, pinchDist = null;
 let needsRender = true;
 
 let TIME_H = window.innerWidth < 768 ? 34 : 26;
@@ -2447,9 +1885,8 @@ function resize() {
     const vW = window.visualViewport ? window.visualViewport.width : window.innerWidth;
     document.body.style.height = Math.floor(vH) + 'px';
     const wrapTop = wrap.getBoundingClientRect().top;
-    const availH = Math.max(180, Math.floor(vH - wrapTop));
     cv.width = Math.floor(vW);
-    cv.height = availH;
+    cv.height = Math.max(180, Math.floor(vH - wrapTop));
     updateSlideTabUI();
     needsRender = true;
 }
@@ -2462,11 +1899,7 @@ setTimeout(resize, 150);
 setTimeout(resize, 500);
 resize();
 
-function toggleDOM() {
-    showDOM = !showDOM;
-    updateSlideTabUI();
-    needsRender = true;
-}
+function toggleDOM() { showDOM = !showDOM; updateSlideTabUI(); needsRender = true; }
 
 let dayLevels = { cdh: null, cdl: null, pdh: null, pdl: null };
 let htfFlow = { bias: 'NEU', score: 0, htf1: { tf: '15m', dir: 'NEU', poc: null }, htf2: { tf: '1h', dir: 'NEU', poc: null }, label: 'HTF:SYNCING' };
@@ -2475,8 +1908,7 @@ let oiState = { active: false, oi: 0, baseOi: 0, candleStartTs: 0, oiDelta: 0, o
 function setSym(s) {
     symbol = s;
     rawStep = STEP_MAP[s] || 1.0;
-    candles = [];
-    peerCandles = [];
+    candles = []; peerCandles = [];
     obData = { bids: [], asks: [], dom_raw: [] };
     dayLevels = { cdh: null, cdl: null, pdh: null, pdl: null };
     htfFlow = { bias: 'NEU', score: 0, htf1: { tf: '15m', dir: 'NEU', poc: null }, htf2: { tf: '1h', dir: 'NEU', poc: null }, label: 'HTF:SYNCING' };
@@ -2491,47 +1923,27 @@ function setTF(t, b) {
     tf = t;
     document.querySelectorAll('#tfBtns .btn').forEach(el => el.classList.remove('active'));
     b.classList.add('active');
-    candles = [];
-    peerCandles = [];
+    candles = []; peerCandles = [];
     fpGlobalCache.clear();
     resetCamera();
     fetchData(true);
     fetchSmtPeer();
 }
-function setTickMult(v) {
-    tickMultMode = v;
-    needsRender = true;
-}
+function setTickMult(v) { tickMultMode = v; needsRender = true; }
 function scaleY(factor) {
     if (minP !== null && maxP !== null) {
         const mid = (maxP + minP) * 0.5;
         const half = Math.max((maxP - minP) * 0.5 * factor, rawStep * 2);
-        minP = mid - half;
-        maxP = mid + half;
-        needsRender = true;
+        minP = mid - half; maxP = mid + half; needsRender = true;
     }
 }
-function scaleX(factor) {
-    candleW = Math.max(40, Math.min(540, candleW * factor));
-    needsRender = true;
-}
-function resetCamera() {
-    panX = 0;
-    minP = null;
-    maxP = null;
-    domScrollRows = 0;
-    candleW = window.innerWidth < 768 ? 185 : 265;
-    needsRender = true;
-}
+function scaleX(factor) { candleW = Math.max(40, Math.min(540, candleW * factor)); needsRender = true; }
+function resetCamera() { panX = 0; minP = null; maxP = null; domScrollRows = 0; candleW = window.innerWidth < 768 ? 185 : 265; needsRender = true; }
 
 function detectZone(x, y) {
     const { chartW, yAxisW } = getLayout();
-    if (x < chartW) {
-        if (y >= cv.height - TIME_H - 6) return 'xaxis';
-        return 'chart';
-    }
-    if (x <= chartW + yAxisW) return 'yaxis';
-    return 'dom';
+    if (x < chartW) return y >= cv.height - TIME_H - 6 ? 'xaxis' : 'chart';
+    return x <= chartW + yAxisW ? 'yaxis' : 'dom';
 }
 
 function applyDrag(dx, dy) {
@@ -2540,8 +1952,7 @@ function applyDrag(dx, dy) {
         panX += dx;
         if (minP !== null && maxP !== null) {
             const shift = (dy / chartH) * (maxP - minP);
-            minP += shift;
-            maxP += shift;
+            minP += shift; maxP += shift;
         }
     } else if (dragMode === 'xaxis') {
         candleW = Math.max(40, Math.min(540, candleW * (1 - dx * 0.006)));
@@ -2557,69 +1968,33 @@ function applyDrag(dx, dy) {
     needsRender = true;
 }
 
-// =========================================================================
-// ZERO-LOAD CANVAS DRAWING TOOLS (H-Line, Diagonal, Box+50%CE, 1-by-1 & All Del)
-// =========================================================================
 const TF_MS_MAP = { '1m': 60000, '3m': 180000, '5m': 300000, '15m': 900000, '30m': 1800000, '1h': 3600000, '4h': 14400000, '1d': 86400000 };
-let activeDrawTool = null;
-let draftDraw = null;
-let userDrawings = {};
+let activeDrawTool = null, draftDraw = null, userDrawings = {};
 try { userDrawings = JSON.parse(localStorage.getItem('sa_drawings_v1') || '{}') || {}; } catch (e) { userDrawings = {}; }
-
-function saveUserDrawings() {
-    try { localStorage.setItem('sa_drawings_v1', JSON.stringify(userDrawings)); } catch (e) {}
-}
-
+function saveUserDrawings() { try { localStorage.setItem('sa_drawings_v1', JSON.stringify(userDrawings)); } catch (e) {} }
 function updateDrawBtnsUI() {
     const map = { hline: 'drawHBtn', trend: 'drawTBtn', box: 'drawBBtn', erase: 'drawEBtn' };
-    Object.entries(map).forEach(([k, id]) => {
-        const el = document.getElementById(id);
-        if (el) el.classList.toggle('active', activeDrawTool === k);
-    });
+    Object.entries(map).forEach(([k, id]) => { const el = document.getElementById(id); if (el) el.classList.toggle('active', activeDrawTool === k); });
 }
-
-function setDrawTool(tool) {
-    activeDrawTool = (activeDrawTool === tool) ? null : tool;
-    draftDraw = null;
-    updateDrawBtnsUI();
-    needsRender = true;
-}
-
-function undoDrawing() {
-    const list = userDrawings[symbol];
-    if (list && list.length > 0) {
-        list.pop();
-        saveUserDrawings();
-        needsRender = true;
-    }
-}
-
+function setDrawTool(tool) { activeDrawTool = (activeDrawTool === tool) ? null : tool; draftDraw = null; updateDrawBtnsUI(); needsRender = true; }
+function undoDrawing() { const list = userDrawings[symbol]; if (list && list.length > 0) { list.pop(); saveUserDrawings(); needsRender = true; } }
 function clearAllDrawings() {
-    if (userDrawings[symbol] && userDrawings[symbol].length > 0) {
-        userDrawings[symbol] = [];
-        saveUserDrawings();
-    }
-    draftDraw = null;
-    activeDrawTool = null;
-    updateDrawBtnsUI();
-    needsRender = true;
+    if (userDrawings[symbol] && userDrawings[symbol].length > 0) { userDrawings[symbol] = []; saveUserDrawings(); }
+    draftDraw = null; activeDrawTool = null; updateDrawBtnsUI(); needsRender = true;
 }
 
 function xToTime(x, rightStart) {
     if (!candles || candles.length === 0) return Date.now();
-    const tfMs = TF_MS_MAP[tf] || 60000;
-    const lastIdx = candles.length - 1;
+    const tfMs = TF_MS_MAP[tf] || 60000, lastIdx = candles.length - 1;
     const fIdx = lastIdx - (rightStart - x) / candleW;
     if (fIdx <= 0) return candles[0].start + fIdx * tfMs;
     if (fIdx >= lastIdx) return candles[lastIdx].start + (fIdx - lastIdx) * tfMs;
     const lo = Math.floor(fIdx);
     return candles[lo].start + (fIdx - lo) * (candles[lo + 1].start - candles[lo].start);
 }
-
 function timeToX(t, rightStart) {
     if (!candles || candles.length === 0) return 0;
-    const tfMs = TF_MS_MAP[tf] || 60000;
-    const lastIdx = candles.length - 1;
+    const tfMs = TF_MS_MAP[tf] || 60000, lastIdx = candles.length - 1;
     if (t <= candles[0].start) return rightStart - (lastIdx - (t - candles[0].start) / tfMs) * candleW;
     if (t >= candles[lastIdx].start) return rightStart - (lastIdx - (lastIdx + (t - candles[lastIdx].start) / tfMs)) * candleW;
     for (let i = 0; i < lastIdx; i++) {
@@ -2630,308 +2005,165 @@ function timeToX(t, rightStart) {
     }
     return rightStart;
 }
-
 function getChartPoint(x, y) {
     if (minP === null || maxP === null || !candles || candles.length === 0) return null;
-    const { chartW, chartH } = getLayout();
-    const pSpan = Math.max(maxP - minP, rawStep);
+    const { chartW, chartH } = getLayout(), pSpan = Math.max(maxP - minP, rawStep);
     const price = minP + ((chartH - y) / chartH) * pSpan;
     const rightStart = chartW - candleW * 0.62 + panX;
     return { price, time: xToTime(x, rightStart), rightStart, chartW, chartH, pSpan };
 }
-
 function ptToSegDist(px, py, x1, y1, x2, y2) {
-    const dx = x2 - x1, dy = y2 - y1;
-    const lenSq = dx * dx + dy * dy;
+    const dx = x2 - x1, dy = y2 - y1, lenSq = dx * dx + dy * dy;
     if (lenSq < 1e-6) return Math.hypot(px - x1, py - y1);
     const t = Math.max(0, Math.min(1, ((px - x1) * dx + (py - y1) * dy) / lenSq));
     return Math.hypot(px - (x1 + t * dx), py - (y1 + t * dy));
 }
-
 function deleteDrawingAt(x, y) {
-    const list = userDrawings[symbol];
-    const cp = getChartPoint(x, y);
+    const list = userDrawings[symbol], cp = getChartPoint(x, y);
     if (!list || list.length === 0 || !cp) return false;
     const pToYLocal = p => cp.chartH - ((p - minP) / cp.pSpan) * cp.chartH;
-
     for (let i = list.length - 1; i >= 0; i--) {
         const d = list[i];
-        if (d.type === 'hline') {
-            if (Math.abs(y - pToYLocal(d.p1)) <= 10) {
-                list.splice(i, 1); saveUserDrawings(); needsRender = true; return true;
-            }
-        } else if (d.type === 'trend') {
-            const x1 = timeToX(d.t1, cp.rightStart), y1 = pToYLocal(d.p1);
-            const x2 = timeToX(d.t2, cp.rightStart), y2 = pToYLocal(d.p2);
-            if (ptToSegDist(x, y, x1, y1, x2, y2) <= 10) {
-                list.splice(i, 1); saveUserDrawings(); needsRender = true; return true;
-            }
-        } else if (d.type === 'box') {
-            const x1 = timeToX(d.t1, cp.rightStart), y1 = pToYLocal(d.p1);
-            const x2 = timeToX(d.t2, cp.rightStart), y2 = pToYLocal(d.p2);
-            const bx1 = Math.min(x1, x2) - 8, bx2 = Math.max(x1, x2) + 8;
-            const by1 = Math.min(y1, y2) - 8, by2 = Math.max(y1, y2) + 8;
-            if (x >= bx1 && x <= bx2 && y >= by1 && y <= by2) {
-                list.splice(i, 1); saveUserDrawings(); needsRender = true; return true;
-            }
+        if (d.type === 'hline' && Math.abs(y - pToYLocal(d.p1)) <= 10) { list.splice(i, 1); saveUserDrawings(); needsRender = true; return true; }
+        if (d.type === 'trend' && ptToSegDist(x, y, timeToX(d.t1, cp.rightStart), pToYLocal(d.p1), timeToX(d.t2, cp.rightStart), pToYLocal(d.p2)) <= 10) { list.splice(i, 1); saveUserDrawings(); needsRender = true; return true; }
+        if (d.type === 'box') {
+            const x1 = timeToX(d.t1, cp.rightStart), y1 = pToYLocal(d.p1), x2 = timeToX(d.t2, cp.rightStart), y2 = pToYLocal(d.p2);
+            if (x >= Math.min(x1, x2) - 8 && x <= Math.max(x1, x2) + 8 && y >= Math.min(y1, y2) - 8 && y <= Math.max(y1, y2) + 8) { list.splice(i, 1); saveUserDrawings(); needsRender = true; return true; }
         }
     }
     return false;
 }
-
 function handleDrawDown(x, y) {
     if (!activeDrawTool) return false;
-    if (activeDrawTool === 'erase') {
-        deleteDrawingAt(x, y);
-        return true;
-    }
+    if (activeDrawTool === 'erase') { deleteDrawingAt(x, y); return true; }
     const cp = getChartPoint(x, y);
     if (!cp) return false;
     if (!userDrawings[symbol]) userDrawings[symbol] = [];
-
     if (activeDrawTool === 'hline') {
         userDrawings[symbol].push({ type: 'hline', p1: cp.price });
-        saveUserDrawings();
-        activeDrawTool = null;
-        updateDrawBtnsUI();
-        needsRender = true;
-        return true;
+        saveUserDrawings(); activeDrawTool = null; updateDrawBtnsUI(); needsRender = true; return true;
     }
     if (draftDraw) {
-        draftDraw.t2 = cp.time;
-        draftDraw.p2 = cp.price;
+        draftDraw.t2 = cp.time; draftDraw.p2 = cp.price;
         userDrawings[symbol].push({ type: draftDraw.type, t1: draftDraw.t1, p1: draftDraw.p1, t2: draftDraw.t2, p2: draftDraw.p2 });
-        saveUserDrawings();
-        draftDraw = null;
-        activeDrawTool = null;
-        updateDrawBtnsUI();
-        needsRender = true;
-        return true;
+        saveUserDrawings(); draftDraw = null; activeDrawTool = null; updateDrawBtnsUI(); needsRender = true; return true;
     }
     draftDraw = { type: activeDrawTool, t1: cp.time, p1: cp.price, t2: cp.time, p2: cp.price, startX: x, startY: y, moved: false };
-    needsRender = true;
-    return true;
+    needsRender = true; return true;
 }
-
 function handleDrawMove(x, y) {
     if (!draftDraw) return false;
     const cp = getChartPoint(x, y);
     if (!cp) return false;
-    draftDraw.t2 = cp.time;
-    draftDraw.p2 = cp.price;
+    draftDraw.t2 = cp.time; draftDraw.p2 = cp.price;
     if (Math.hypot(x - draftDraw.startX, y - draftDraw.startY) > 12) draftDraw.moved = true;
-    needsRender = true;
-    return true;
+    needsRender = true; return true;
 }
-
 function handleDrawUp() {
     if (!draftDraw || !draftDraw.moved) return false;
     if (!userDrawings[symbol]) userDrawings[symbol] = [];
     userDrawings[symbol].push({ type: draftDraw.type, t1: draftDraw.t1, p1: draftDraw.p1, t2: draftDraw.t2, p2: draftDraw.p2 });
-    saveUserDrawings();
-    draftDraw = null;
-    activeDrawTool = null;
-    updateDrawBtnsUI();
-    needsRender = true;
-    return true;
+    saveUserDrawings(); draftDraw = null; activeDrawTool = null; updateDrawBtnsUI(); needsRender = true; return true;
 }
-
 function drawUserDrawings(rightStart, chartW, chartH, pToY, dec) {
     const list = (userDrawings[symbol] || []).slice();
     if (draftDraw) list.push(draftDraw);
     if (list.length === 0) return;
-
-    ctx.save();
-    ctx.beginPath();
-    ctx.rect(0, 0, chartW, chartH);
-    ctx.clip();
-
+    ctx.save(); ctx.beginPath(); ctx.rect(0, 0, chartW, chartH); ctx.clip();
     list.forEach(d => {
         if (d.type === 'hline') {
             const py = pToY(d.p1);
             if (py < -5 || py > chartH + 5) return;
-            ctx.strokeStyle = '#00e5ff';
-            ctx.lineWidth = 1.5;
+            ctx.strokeStyle = '#00e5ff'; ctx.lineWidth = 1.5;
             ctx.beginPath(); ctx.moveTo(0, py); ctx.lineTo(chartW, py); ctx.stroke();
-
-            const lbl = d.p1.toFixed(dec);
-            ctx.font = 'bold 9px monospace';
+            const lbl = d.p1.toFixed(dec); ctx.font = 'bold 9px monospace';
             const tw = ctx.measureText(lbl).width + 8;
-            ctx.fillStyle = '#00e5ff';
-            ctx.fillRect(chartW - tw - 2, py - 7, tw, 14);
-            ctx.fillStyle = '#000';
-            ctx.textAlign = 'right';
-            ctx.textBaseline = 'middle';
-            ctx.fillText(lbl, chartW - 6, py);
+            ctx.fillStyle = '#00e5ff'; ctx.fillRect(chartW - tw - 2, py - 7, tw, 14);
+            ctx.fillStyle = '#000'; ctx.textAlign = 'right'; ctx.textBaseline = 'middle'; ctx.fillText(lbl, chartW - 6, py);
         } else if (d.type === 'trend') {
-            const x1 = timeToX(d.t1, rightStart), y1 = pToY(d.p1);
-            const x2 = timeToX(d.t2, rightStart), y2 = pToY(d.p2);
-            ctx.strokeStyle = '#ffd740';
-            ctx.lineWidth = 1.8;
+            const x1 = timeToX(d.t1, rightStart), y1 = pToY(d.p1), x2 = timeToX(d.t2, rightStart), y2 = pToY(d.p2);
+            ctx.strokeStyle = '#ffd740'; ctx.lineWidth = 1.8;
             ctx.beginPath(); ctx.moveTo(x1, y1); ctx.lineTo(x2, y2); ctx.stroke();
-            ctx.fillStyle = '#ffd740';
-            ctx.beginPath(); ctx.arc(x1, y1, 3, 0, Math.PI * 2); ctx.arc(x2, y2, 3, 0, Math.PI * 2); ctx.fill();
+            ctx.fillStyle = '#ffd740'; ctx.beginPath(); ctx.arc(x1, y1, 3, 0, Math.PI * 2); ctx.arc(x2, y2, 3, 0, Math.PI * 2); ctx.fill();
         } else if (d.type === 'box') {
-            const x1 = timeToX(d.t1, rightStart), y1 = pToY(d.p1);
-            const x2 = timeToX(d.t2, rightStart), y2 = pToY(d.p2);
-            const bx = Math.min(x1, x2), by = Math.min(y1, y2);
-            const bw = Math.abs(x2 - x1), bh = Math.abs(y2 - y1);
-            ctx.fillStyle = 'rgba(0, 229, 255, 0.12)';
-            ctx.fillRect(bx, by, bw, bh);
-            ctx.strokeStyle = '#00e5ff';
-            ctx.lineWidth = 1.2;
-            ctx.strokeRect(bx, by, bw, bh);
-            // 50% Midline (CE)
-            ctx.save();
-            ctx.setLineDash([4, 4]);
-            ctx.strokeStyle = 'rgba(255, 235, 59, 0.65)';
-            ctx.beginPath(); ctx.moveTo(bx, by + bh * 0.5); ctx.lineTo(bx + bw, by + bh * 0.5); ctx.stroke();
-            ctx.restore();
+            const x1 = timeToX(d.t1, rightStart), y1 = pToY(d.p1), x2 = timeToX(d.t2, rightStart), y2 = pToY(d.p2);
+            const bx = Math.min(x1, x2), by = Math.min(y1, y2), bw = Math.abs(x2 - x1), bh = Math.abs(y2 - y1);
+            ctx.fillStyle = 'rgba(0, 229, 255, 0.12)'; ctx.fillRect(bx, by, bw, bh);
+            ctx.strokeStyle = '#00e5ff'; ctx.lineWidth = 1.2; ctx.strokeRect(bx, by, bw, bh);
+            ctx.save(); ctx.setLineDash([4, 4]); ctx.strokeStyle = 'rgba(255, 235, 59, 0.65)';
+            ctx.beginPath(); ctx.moveTo(bx, by + bh * 0.5); ctx.lineTo(bx + bw, by + bh * 0.5); ctx.stroke(); ctx.restore();
         }
     });
-
     ctx.restore();
 }
 
-window.addEventListener('keydown', e => {
-    if (e.key === 'Escape' && (activeDrawTool || draftDraw)) {
-        activeDrawTool = null;
-        draftDraw = null;
-        updateDrawBtnsUI();
-        needsRender = true;
-    }
-});
-
+window.addEventListener('keydown', e => { if (e.key === 'Escape' && (activeDrawTool || draftDraw)) { activeDrawTool = null; draftDraw = null; updateDrawBtnsUI(); needsRender = true; } });
 cv.addEventListener('mousedown', e => {
-    const r = cv.getBoundingClientRect();
-    lastX = e.clientX - r.left;
-    lastY = e.clientY - r.top;
+    const r = cv.getBoundingClientRect(); lastX = e.clientX - r.left; lastY = e.clientY - r.top;
     const z = detectZone(lastX, lastY);
-    if (z === 'chart' && activeDrawTool) {
-        handleDrawDown(lastX, lastY);
-        return;
-    }
+    if (z === 'chart' && activeDrawTool) { handleDrawDown(lastX, lastY); return; }
     dragMode = z;
 });
-
 window.addEventListener('mousemove', e => {
-    const r = cv.getBoundingClientRect();
-    curX = e.clientX - r.left;
-    curY = e.clientY - r.top;
+    const r = cv.getBoundingClientRect(); curX = e.clientX - r.left; curY = e.clientY - r.top;
     const z = detectZone(curX, curY);
-    cv.style.cursor = activeDrawTool && z === 'chart'
-        ? (activeDrawTool === 'erase' ? 'not-allowed' : 'cell')
-        : ((z === 'xaxis') ? 'ew-resize' : ((z === 'yaxis') ? 'ns-resize' : ((z === 'dom') ? 'ns-resize' : 'crosshair')));
-
-    if (draftDraw) {
-        handleDrawMove(curX, curY);
-    } else if (dragMode) {
-        applyDrag(curX - lastX, curY - lastY);
-        lastX = curX;
-        lastY = curY;
-    } else {
-        needsRender = true;
-    }
+    cv.style.cursor = activeDrawTool && z === 'chart' ? (activeDrawTool === 'erase' ? 'not-allowed' : 'cell') : ((z === 'xaxis') ? 'ew-resize' : ((z === 'yaxis' || z === 'dom') ? 'ns-resize' : 'crosshair'));
+    if (draftDraw) handleDrawMove(curX, curY);
+    else if (dragMode) { applyDrag(curX - lastX, curY - lastY); lastX = curX; lastY = curY; }
+    else needsRender = true;
 });
-
-window.addEventListener('mouseup', () => {
-    if (draftDraw) handleDrawUp();
-    dragMode = null;
-});
-
+window.addEventListener('mouseup', () => { if (draftDraw) handleDrawUp(); dragMode = null; });
 cv.addEventListener('dblclick', e => {
     if (activeDrawTool) return;
     const r = cv.getBoundingClientRect();
-    if (detectZone(e.clientX - r.left, e.clientY - r.top) === 'dom') {
-        domScrollRows = 0;
-        needsRender = true;
-    } else {
-        resetCamera();
-    }
+    if (detectZone(e.clientX - r.left, e.clientY - r.top) === 'dom') { domScrollRows = 0; needsRender = true; }
+    else resetCamera();
 });
-
 cv.addEventListener('wheel', e => {
     e.preventDefault();
-    const { chartH } = getLayout();
-    const zone = detectZone(curX, curY);
-    const zoomIn = e.deltaY < 0;
-
-    if (zone === 'dom') {
-        domScrollRows += (e.deltaY > 0 ? -2 : 2);
-    } else if (zone === 'yaxis') {
-        scaleY(zoomIn ? 0.84 : 1.19);
-    } else if (zone === 'xaxis') {
-        scaleX(zoomIn ? 1.15 : 0.87);
-    } else {
-        const zx = zoomIn ? 1.15 : 0.87;
-        candleW = Math.max(40, Math.min(540, candleW * zx));
+    const { chartH } = getLayout(), zone = detectZone(curX, curY), zoomIn = e.deltaY < 0;
+    if (zone === 'dom') domScrollRows += (e.deltaY > 0 ? -2 : 2);
+    else if (zone === 'yaxis') scaleY(zoomIn ? 0.84 : 1.19);
+    else if (zone === 'xaxis') scaleX(zoomIn ? 1.15 : 0.87);
+    else {
+        candleW = Math.max(40, Math.min(540, candleW * (zoomIn ? 1.15 : 0.87)));
         if (!e.shiftKey && minP !== null && maxP !== null) {
-            const zy = zoomIn ? 0.85 : 1.18;
-            const span = maxP - minP;
-            const newSpan = Math.max(rawStep * 6, span * zy);
+            const span = maxP - minP, newSpan = Math.max(rawStep * 6, span * (zoomIn ? 0.85 : 1.18));
             const mouseRatio = Math.max(0.1, Math.min(0.9, (chartH - curY) / chartH));
             const mousePrice = minP + span * mouseRatio;
-            minP = mousePrice - newSpan * mouseRatio;
-            maxP = minP + newSpan;
+            minP = mousePrice - newSpan * mouseRatio; maxP = minP + newSpan;
         }
     }
     needsRender = true;
 }, { passive: false });
-
 cv.addEventListener('touchstart', e => {
     e.preventDefault();
     const r = cv.getBoundingClientRect();
     if (e.touches.length === 1) {
-        lastX = e.touches[0].clientX - r.left;
-        lastY = e.touches[0].clientY - r.top;
-        curX = lastX; curY = lastY;
+        lastX = e.touches[0].clientX - r.left; lastY = e.touches[0].clientY - r.top; curX = lastX; curY = lastY;
         const z = detectZone(lastX, lastY);
-        if (z === 'chart' && activeDrawTool) {
-            handleDrawDown(lastX, lastY);
-            dragMode = null;
-            pinchDist = null;
-            return;
-        }
-        dragMode = z;
-        pinchDist = null;
+        if (z === 'chart' && activeDrawTool) { handleDrawDown(lastX, lastY); dragMode = null; pinchDist = null; return; }
+        dragMode = z; pinchDist = null;
     } else if (e.touches.length === 2) {
-        dragMode = null;
-        pinchDist = Math.hypot(e.touches[0].clientX - e.touches[1].clientX, e.touches[0].clientY - e.touches[1].clientY);
+        dragMode = null; pinchDist = Math.hypot(e.touches[0].clientX - e.touches[1].clientX, e.touches[0].clientY - e.touches[1].clientY);
     }
 }, { passive: false });
-
 cv.addEventListener('touchmove', e => {
     e.preventDefault();
     const r = cv.getBoundingClientRect();
     if (e.touches.length === 1 && draftDraw) {
-        const tx = e.touches[0].clientX - r.left;
-        const ty = e.touches[0].clientY - r.top;
-        handleDrawMove(tx, ty);
-        lastX = tx; lastY = ty; curX = tx; curY = ty;
+        const tx = e.touches[0].clientX - r.left, ty = e.touches[0].clientY - r.top;
+        handleDrawMove(tx, ty); lastX = tx; lastY = ty; curX = tx; curY = ty;
     } else if (e.touches.length === 1 && dragMode) {
-        const tx = e.touches[0].clientX - r.left;
-        const ty = e.touches[0].clientY - r.top;
-        applyDrag(tx - lastX, ty - lastY);
-        lastX = tx; lastY = ty; curX = tx; curY = ty;
+        const tx = e.touches[0].clientX - r.left, ty = e.touches[0].clientY - r.top;
+        applyDrag(tx - lastX, ty - lastY); lastX = tx; lastY = ty; curX = tx; curY = ty;
     } else if (e.touches.length === 2 && pinchDist !== null) {
         const newDist = Math.hypot(e.touches[0].clientX - e.touches[1].clientX, e.touches[0].clientY - e.touches[1].clientY);
-        if (newDist > 10) {
-            const ratio = newDist / pinchDist;
-            candleW = Math.max(40, Math.min(540, candleW * ratio));
-            scaleY(1 / ratio);
-            pinchDist = newDist;
-            needsRender = true;
-        }
+        if (newDist > 10) { const ratio = newDist / pinchDist; candleW = Math.max(40, Math.min(540, candleW * ratio)); scaleY(1 / ratio); pinchDist = newDist; needsRender = true; }
     }
 }, { passive: false });
+cv.addEventListener('touchend', () => { if (draftDraw) handleDrawUp(); dragMode = null; pinchDist = null; });
 
-cv.addEventListener('touchend', () => {
-    if (draftDraw) handleDrawUp();
-    dragMode = null;
-    pinchDist = null;
-});
-
-// STEALTH CLIENT-SIDE BINANCE OI FETCHER (Multi-Sample Rolling Consistency + 3-Candle Baseline!)
 async function fetchClientOI() {
     if (document.hidden) return;
     const reqSym = symbol;
@@ -2947,7 +2179,6 @@ async function fetchClientOI() {
         const storeKey = `sa_oi_ring_${reqSym}`;
         if (!Array.isArray(oiState.history)) oiState.history = [];
 
-        // 1. On first load, seed history from sessionStorage or Binance 5m OI History (last 3 bars)
         if (!oiState.active || oiState.baseOi <= 0 || oiState.history.length === 0) {
             let saved = null;
             try { saved = JSON.parse(sessionStorage.getItem(storeKey) || 'null'); } catch (e) {}
@@ -2956,109 +2187,58 @@ async function fetchClientOI() {
                 oiState.baseOi = saved.baseOi || oiState.history[0];
                 oiState.candleStartTs = saved.candleStartTs || curCandleStart;
             } else {
-                oiState.baseOi = curOi;
-                oiState.candleStartTs = curCandleStart;
-                try {
-                    const hRes = await fetch(`https://fapi.binance.com/futures/data/openInterestHist?symbol=${reqSym}&period=5m&limit=3`);
-                    if (hRes.ok) {
-                        const hArr = await hRes.json();
-                        if (Array.isArray(hArr) && hArr.length > 0) {
-                            const histVals = hArr.map(x => parseFloat(x.sumOpenInterest) || 0).filter(v => v > 0);
-                            if (histVals.length > 0) {
-                                oiState.history = histVals;
-                                oiState.baseOi = histVals[0];
-                            }
-                        }
-                    }
-                } catch (e) {}
+                oiState.baseOi = curOi; oiState.candleStartTs = curCandleStart;
             }
         } else if (curCandleStart > 0 && oiState.candleStartTs > 0 && curCandleStart !== oiState.candleStartTs) {
-            // Smooth 3-candle rolling anchor so OI baseline tracks multi-candle flow without sudden zero-reset
             oiState.baseOi = (oiState.baseOi * 0.45) + (oiState.oi * 0.55);
             oiState.candleStartTs = curCandleStart;
         }
 
-        // 2. Push current OI to rolling 10-sample window (only if changed or window < 4)
         const lastSample = oiState.history.length > 0 ? oiState.history[oiState.history.length - 1] : 0;
         if (Math.abs(curOi - lastSample) > 1e-6 || oiState.history.length < 4) {
             oiState.history.push(curOi);
             if (oiState.history.length > 10) oiState.history.shift();
         }
 
-        // 3. Calculate Multi-Step Consistency (How many steps rose vs fell across the window)
         let upSteps = 0, downSteps = 0;
         for (let i = 1; i < oiState.history.length; i++) {
             const diff = oiState.history[i] - oiState.history[i - 1];
-            if (diff > 0) upSteps++;
-            else if (diff < 0) downSteps++;
+            if (diff > 0) upSteps++; else if (diff < 0) downSteps++;
         }
         const totSteps = upSteps + downSteps;
-        const winStartOi = oiState.history.length > 0 ? oiState.history[0] : curOi;
-        const winDelta = curOi - winStartOi;
+        const winDelta = curOi - (oiState.history[0] || curOi);
         const baseDelta = curOi - oiState.baseOi;
-
-        // Weighted Real OI Delta (60% Rolling Window Delta + 40% Multi-Candle Baseline Delta)
         const realOiDelta = (winDelta * 0.60) + (baseDelta * 0.40);
         let consistency = 'FLAT';
         if (totSteps >= 2) {
-            if (upSteps > downSteps && winDelta > 0 && baseDelta >= 0) {
-                consistency = (upSteps / totSteps >= 0.65) ? 'CONSISTENT_UP' : 'MILD_UP';
-            } else if (downSteps > upSteps && winDelta < 0 && baseDelta <= 0) {
-                consistency = (downSteps / totSteps >= 0.65) ? 'CONSISTENT_DOWN' : 'MILD_DOWN';
-            } else {
-                consistency = 'CHOPPY';
-            }
-        } else if (Math.abs(realOiDelta) > 0) {
-            consistency = realOiDelta > 0 ? 'MILD_UP' : 'MILD_DOWN';
-        }
+            if (upSteps > downSteps && winDelta > 0 && baseDelta >= 0) consistency = (upSteps / totSteps >= 0.65) ? 'CONSISTENT_UP' : 'MILD_UP';
+            else if (downSteps > upSteps && winDelta < 0 && baseDelta <= 0) consistency = (downSteps / totSteps >= 0.65) ? 'CONSISTENT_DOWN' : 'MILD_DOWN';
+            else consistency = 'CHOPPY';
+        } else if (Math.abs(realOiDelta) > 0) consistency = realOiDelta > 0 ? 'MILD_UP' : 'MILD_DOWN';
 
-        oiState.oi = curOi;
-        oiState.oiDelta = realOiDelta;
-        oiState.winDelta = winDelta;
-        oiState.upSteps = upSteps;
-        oiState.downSteps = downSteps;
-        oiState.consistency = consistency;
-        oiState.oiPct = oiState.baseOi > 0 ? ((realOiDelta / oiState.baseOi) * 100) : 0;
-        oiState.active = true;
-        oiState.updatedAt = Date.now();
-
-        try {
-            sessionStorage.setItem(storeKey, JSON.stringify({
-                baseOi: oiState.baseOi,
-                candleStartTs: oiState.candleStartTs,
-                history: oiState.history,
-                ts: Date.now()
-            }));
-        } catch (e) {}
-
+        oiState.oi = curOi; oiState.oiDelta = realOiDelta; oiState.consistency = consistency;
+        oiState.active = true; oiState.updatedAt = Date.now();
+        try { sessionStorage.setItem(storeKey, JSON.stringify({ baseOi: oiState.baseOi, candleStartTs: oiState.candleStartTs, history: oiState.history, ts: Date.now() })); } catch (e) {}
         needsRender = true;
     } catch (e) {
         if (Date.now() - oiState.updatedAt > 30000) oiState.active = false;
     }
 }
-setInterval(() => {
-    if (!document.hidden) fetchClientOI();
-}, 6000);
+setInterval(() => { if (!document.hidden) fetchClientOI(); }, 6000);
 setTimeout(fetchClientOI, 600);
 
-let fetching = false;
-let fetchSeq = 0;
-let dataVersion = 0;
+let fetching = false, fetchSeq = 0, dataVersion = 0;
 async function fetchData(forceNow = false) {
     if (fetching && !forceNow) return;
     fetching = true;
-    const mySeq = ++fetchSeq;
-    const reqSym = symbol;
-    const reqTf = tf;
+    const mySeq = ++fetchSeq, reqSym = symbol, reqTf = tf;
     const oiQuery = oiState.active ? `&c_oi=${oiState.oi.toFixed(2)}&c_oid=${oiState.oiDelta.toFixed(2)}` : '';
     try {
         const [cRes, obRes] = await Promise.all([
             fetch(`/api/candles?symbol=${reqSym}&timeframe=${reqTf}&limit=30`),
             fetch(`/api/orderbook?symbol=${reqSym}&limit=80${oiQuery}`)
         ]);
-        const cData = await cRes.json();
-        const oData = await obRes.json();
-
+        const cData = await cRes.json(), oData = await obRes.json();
         if (mySeq !== fetchSeq || reqSym !== symbol || reqTf !== tf) return;
 
         if (cData.status === 'ok' && cData.candles && cData.symbol === symbol) {
@@ -3066,25 +2246,19 @@ async function fetchData(forceNow = false) {
             if (cData.day_levels) dayLevels = cData.day_levels;
             if (cData.htf_flow) htfFlow = cData.htf_flow;
             if (candles.length > 0) {
-                const last = candles[candles.length - 1];
-                const pxEl = document.getElementById('pxBox');
+                const last = candles[candles.length - 1], pxEl = document.getElementById('pxBox');
                 pxEl.innerText = last.close;
                 pxEl.style.color = last.close >= last.open ? '#00e676' : '#ff5252';
             }
         }
-        if (oData.status === 'ok' && oData.symbol === symbol) {
-            obData = oData;
-        }
+        if (oData.status === 'ok' && oData.symbol === symbol) obData = oData;
         document.getElementById('connTxt').innerText = '● SYNC';
         document.getElementById('connTxt').style.color = '#00e676';
-        dataVersion++;
-        needsRender = true;
+        dataVersion++; needsRender = true;
     } catch (e) {
         document.getElementById('connTxt').innerText = '● RETRY';
         document.getElementById('connTxt').style.color = '#ff9800';
-    } finally {
-        if (mySeq === fetchSeq) fetching = false;
-    }
+    } finally { if (mySeq === fetchSeq) fetching = false; }
 }
 
 async function fetchSmtPeer() {
@@ -3092,141 +2266,78 @@ async function fetchSmtPeer() {
     try {
         const res = await fetch(`/api/candles?symbol=${peerSym}&timeframe=${tf}&limit=30`);
         const d = await res.json();
-        if (d.status === 'ok' && d.candles) {
-            peerCandles = d.candles;
-            updateSmtRadar(peerSym);
-            needsRender = true;
-        }
+        if (d.status === 'ok' && d.candles) { peerCandles = d.candles; updateSmtRadar(peerSym); needsRender = true; }
     } catch (e) {}
 }
 
 function updateSmtRadar(peerSym) {
     const el = document.getElementById('smtRadarBox');
     if (!candles || candles.length < 10 || !peerCandles || peerCandles.length < 10) return;
-
     if (smtState.sym !== symbol || smtState.tf !== tf) {
         smtState = { bias: 0, text: 'SYNCED', sym: symbol, tf: tf, pivotPx: null, peerPivotPx: null, invalidPx: null, targetPx: null, age: 0 };
     }
-
-    const peerMap = new Map();
-    peerCandles.forEach(p => peerMap.set(p.start, p));
-    const aligned = [];
-    candles.slice(-28).forEach(c => {
-        const p = peerMap.get(c.start);
-        if (p) aligned.push({ c, p });
-    });
+    const peerMap = new Map(); peerCandles.forEach(p => peerMap.set(p.start, p));
+    const aligned = []; candles.slice(-28).forEach(c => { const p = peerMap.get(c.start); if (p) aligned.push({ c, p }); });
     if (aligned.length < 10) return;
 
-    const n = aligned.length;
-    const cLast = aligned[n - 1].c;
-    const pLast = aligned[n - 1].p;
-
+    const n = aligned.length, cLast = aligned[n - 1].c, pLast = aligned[n - 1].p;
     let swingLowIdx = -1, swingHighIdx = -1;
     for (let i = n - 4; i >= 2; i--) {
         if (swingLowIdx === -1) {
             const cLo = aligned[i].c.low, pLo = aligned[i].p.low;
-            const cIsPivotLo = cLo <= aligned[i - 1].c.low && cLo <= aligned[i - 2].c.low && cLo <= aligned[i + 1].c.low && cLo <= aligned[i + 2].c.low;
-            const pIsPivotLo = pLo <= aligned[i - 1].p.low && pLo <= aligned[i - 2].p.low && pLo <= aligned[i + 1].p.low && pLo <= aligned[i + 2].p.low;
-            if (cIsPivotLo || pIsPivotLo) swingLowIdx = i;
+            if ((cLo <= aligned[i-1].c.low && cLo <= aligned[i-2].c.low && cLo <= aligned[i+1].c.low && cLo <= aligned[i+2].c.low) ||
+                (pLo <= aligned[i-1].p.low && pLo <= aligned[i-2].p.low && pLo <= aligned[i+1].p.low && pLo <= aligned[i+2].p.low)) swingLowIdx = i;
         }
         if (swingHighIdx === -1) {
             const cHi = aligned[i].c.high, pHi = aligned[i].p.high;
-            const cIsPivotHi = cHi >= aligned[i - 1].c.high && cHi >= aligned[i - 2].c.high && cHi >= aligned[i + 1].c.high && cHi >= aligned[i + 2].c.high;
-            const pIsPivotHi = pHi >= aligned[i - 1].p.high && pHi >= aligned[i - 2].p.high && pHi >= aligned[i + 1].p.high && pHi >= aligned[i + 2].p.high;
-            if (cIsPivotHi || pIsPivotHi) swingHighIdx = i;
+            if ((cHi >= aligned[i-1].c.high && cHi >= aligned[i-2].c.high && cHi >= aligned[i+1].c.high && cHi >= aligned[i+2].c.high) ||
+                (pHi >= aligned[i-1].p.high && pHi >= aligned[i-2].p.high && pHi >= aligned[i+1].p.high && pHi >= aligned[i+2].p.high)) swingHighIdx = i;
         }
         if (swingLowIdx !== -1 && swingHighIdx !== -1) break;
     }
 
-    const shortSym = symbol.replace('USDT', '');
-    const shortPeer = peerSym.replace('USDT', '');
+    const shortSym = symbol.replace('USDT', ''), shortPeer = peerSym.replace('USDT', '');
     const dec = rawStep < 0.01 ? 4 : (rawStep < 1 ? 2 : 1);
 
-    // Check Invalidation or Target Completion of Existing Locked Swing SMT
-    if (smtState.bias === 1) {
-        const bothBrokeLow = (cLast.close < smtState.invalidPx) && (smtState.peerPivotPx !== null && pLast.low < smtState.peerPivotPx);
-        const hitOppHigh = smtState.targetPx !== null && cLast.high >= smtState.targetPx;
-        if (bothBrokeLow || hitOppHigh) {
-            smtState = { bias: 0, text: 'SYNCED', sym: symbol, tf: tf, pivotPx: null, peerPivotPx: null, invalidPx: null, targetPx: null, age: 0 };
-        }
-    } else if (smtState.bias === -1) {
-        const bothBrokeHigh = (cLast.close > smtState.invalidPx) && (smtState.peerPivotPx !== null && pLast.high > smtState.peerPivotPx);
-        const hitOppLow = smtState.targetPx !== null && cLast.low <= smtState.targetPx;
-        if (bothBrokeHigh || hitOppLow) {
-            smtState = { bias: 0, text: 'SYNCED', sym: symbol, tf: tf, pivotPx: null, peerPivotPx: null, invalidPx: null, targetPx: null, age: 0 };
-        }
+    if (smtState.bias === 1 && ((cLast.close < smtState.invalidPx && smtState.peerPivotPx !== null && pLast.low < smtState.peerPivotPx) || (smtState.targetPx !== null && cLast.high >= smtState.targetPx))) {
+        smtState = { bias: 0, text: 'SYNCED', sym: symbol, tf: tf, pivotPx: null, peerPivotPx: null, invalidPx: null, targetPx: null, age: 0 };
+    } else if (smtState.bias === -1 && ((cLast.close > smtState.invalidPx && smtState.peerPivotPx !== null && pLast.high > smtState.peerPivotPx) || (smtState.targetPx !== null && cLast.low <= smtState.targetPx))) {
+        smtState = { bias: 0, text: 'SYNCED', sym: symbol, tf: tf, pivotPx: null, peerPivotPx: null, invalidPx: null, targetPx: null, age: 0 };
     }
 
-    // Scan Post-Pivot Window for Fresh Structural Swing SMT (Locks & Persists!)
     let freshBull = null, freshBear = null;
     if (swingLowIdx !== -1) {
-        const refCLo = aligned[swingLowIdx].c.low;
-        const refPLo = aligned[swingLowIdx].p.low;
+        const refCLo = aligned[swingLowIdx].c.low, refPLo = aligned[swingLowIdx].p.low;
         let postCLo = Infinity, postPLo = Infinity, sweepAge = 99;
         for (let j = swingLowIdx + 1; j < n; j++) {
             if (aligned[j].c.low < postCLo) postCLo = aligned[j].c.low;
             if (aligned[j].p.low < postPLo) postPLo = aligned[j].p.low;
             if ((aligned[j].c.low < refCLo) !== (aligned[j].p.low < refPLo)) sweepAge = n - 1 - j;
         }
-        const cSwept = postCLo < refCLo;
-        const pSwept = postPLo < refPLo;
-        if (cSwept !== pSwept && sweepAge <= 10 && cLast.close >= postCLo) {
-            const stronger = !cSwept ? shortSym : shortPeer;
-            const oppHi = swingHighIdx !== -1 ? aligned[swingHighIdx].c.high : null;
-            freshBull = {
-                bias: 1, sym: symbol, tf: tf,
-                pivotPx: refCLo, peerPivotPx: refPLo,
-                invalidPx: Math.min(refCLo, postCLo), targetPx: oppHi, age: sweepAge,
-                text: `BULL SWING SMT (${stronger} Held ${refCLo.toFixed(dec)} | ${sweepAge}c)`
-            };
+        if ((postCLo < refCLo) !== (postPLo < refPLo) && sweepAge <= 10 && cLast.close >= postCLo) {
+            const stronger = !(postCLo < refCLo) ? shortSym : shortPeer;
+            freshBull = { bias: 1, sym: symbol, tf: tf, pivotPx: refCLo, peerPivotPx: refPLo, invalidPx: Math.min(refCLo, postCLo), targetPx: swingHighIdx !== -1 ? aligned[swingHighIdx].c.high : null, age: sweepAge, text: `BULL SWING SMT (${stronger} Held ${refCLo.toFixed(dec)} | ${sweepAge}c)` };
         }
     }
-
     if (swingHighIdx !== -1) {
-        const refCHi = aligned[swingHighIdx].c.high;
-        const refPHi = aligned[swingHighIdx].p.high;
+        const refCHi = aligned[swingHighIdx].c.high, refPHi = aligned[swingHighIdx].p.high;
         let postCHi = -Infinity, postPHi = -Infinity, sweepAge = 99;
         for (let j = swingHighIdx + 1; j < n; j++) {
             if (aligned[j].c.high > postCHi) postCHi = aligned[j].c.high;
             if (aligned[j].p.high > postPHi) postPHi = aligned[j].p.high;
             if ((aligned[j].c.high > refCHi) !== (aligned[j].p.high > refPHi)) sweepAge = n - 1 - j;
         }
-        const cSwept = postCHi > refCHi;
-        const pSwept = postPHi > refPHi;
-        if (cSwept !== pSwept && sweepAge <= 10 && cLast.close <= postCHi) {
-            const weaker = !cSwept ? shortSym : shortPeer;
-            const oppLo = swingLowIdx !== -1 ? aligned[swingLowIdx].c.low : null;
-            freshBear = {
-                bias: -1, sym: symbol, tf: tf,
-                pivotPx: refCHi, peerPivotPx: refPHi,
-                invalidPx: Math.max(refCHi, postCHi), targetPx: oppLo, age: sweepAge,
-                text: `BEAR SWING SMT (${weaker} Failed ${refCHi.toFixed(dec)} | ${sweepAge}c)`
-            };
+        if ((postCHi > refCHi) !== (postPHi > refPHi) && sweepAge <= 10 && cLast.close <= postCHi) {
+            const weaker = !(postCHi > refCHi) ? shortSym : shortPeer;
+            freshBear = { bias: -1, sym: symbol, tf: tf, pivotPx: refCHi, peerPivotPx: refPHi, invalidPx: Math.max(refCHi, postCHi), targetPx: swingLowIdx !== -1 ? aligned[swingLowIdx].c.low : null, age: sweepAge, text: `BEAR SWING SMT (${weaker} Failed ${refCHi.toFixed(dec)} | ${sweepAge}c)` };
         }
     }
+    if (freshBull && (!freshBear || freshBull.age <= freshBear.age)) smtState = freshBull;
+    else if (freshBear) smtState = freshBear;
 
-    if (freshBull && (!freshBear || freshBull.age <= freshBear.age)) {
-        smtState = freshBull;
-    } else if (freshBear) {
-        smtState = freshBear;
-    }
-
-    if (smtState.bias === 1) {
-        el.style.background = 'rgba(0, 229, 255, 0.22)';
-        el.style.borderColor = '#00e5ff';
-        el.style.color = '#00e5ff';
-        el.innerText = `🚨 ${smtState.text}`;
-    } else if (smtState.bias === -1) {
-        el.style.background = 'rgba(255, 145, 0, 0.22)';
-        el.style.borderColor = '#ff9100';
-        el.style.color = '#ffab00';
-        el.innerText = `🚨 ${smtState.text}`;
-    } else {
-        el.style.background = '#181d2c';
-        el.style.borderColor = '#37474f';
-        el.style.color = '#90a4ae';
-        el.innerText = `🔗 SWING SMT: ${shortSym}/${shortPeer} SYNCED`;
-    }
+    if (smtState.bias === 1) { el.style.background = 'rgba(0,229,255,0.22)'; el.style.borderColor = '#00e5ff'; el.style.color = '#00e5ff'; el.innerText = `🚨 ${smtState.text}`; }
+    else if (smtState.bias === -1) { el.style.background = 'rgba(255,145,0,0.22)'; el.style.borderColor = '#ff9100'; el.style.color = '#ffab00'; el.innerText = `🚨 ${smtState.text}`; }
+    else { el.style.background = '#181d2c'; el.style.borderColor = '#37474f'; el.style.color = '#90a4ae'; el.innerText = `🔗 SWING SMT: ${shortSym}/${shortPeer} SYNCED`; }
 }
 
 function fmt(v) {
@@ -3239,17 +2350,14 @@ function fmt(v) {
 }
 
 const fpGlobalCache = new Map();
-
 function groupFootprint(fpRaw, low, high, effStep, closePx, liveRestBench) {
     if (!fpRaw) return [];
     const arr = Array.isArray(fpRaw) ? fpRaw : Object.values(fpRaw);
     if (arr.length === 0) return [];
-    const firstV = arr[0] ? (arr[0].volume || 0) : 0;
-    const lastV = arr[arr.length - 1] ? (arr[arr.length - 1].volume || 0) : 0;
+    const firstV = arr[0] ? (arr[0].volume || 0) : 0, lastV = arr[arr.length - 1] ? (arr[arr.length - 1].volume || 0) : 0;
     const cacheKey = `${symbol}_${tf}_${effStep.toFixed(6)}_${low}_${high}_${arr.length}_${firstV.toFixed(3)}_${lastV.toFixed(3)}`;
     const hit = fpGlobalCache.get(cacheKey);
     if (hit) return hit;
-
     if (fpGlobalCache.size > 400) fpGlobalCache.clear();
     const res = _computeGroupFootprint(arr, low, high, effStep, closePx, liveRestBench);
     fpGlobalCache.set(cacheKey, res);
@@ -3258,49 +2366,21 @@ function groupFootprint(fpRaw, low, high, effStep, closePx, liveRestBench) {
 
 function _computeGroupFootprint(fpRaw, low, high, effStep, closePx, liveRestBench) {
     const map = new Map();
-    const arr = Array.isArray(fpRaw) ? fpRaw : Object.values(fpRaw || {});
-    arr.forEach(l => {
+    fpRaw.forEach(l => {
         if (l.price < low - effStep * 2.5 || l.price > high + effStep * 2.5) return;
-        const bucket = Math.floor(l.price / effStep + 1e-9) * effStep;
-        const key = bucket.toFixed(6);
+        const bucket = Math.floor(l.price / effStep + 1e-9) * effStep, key = bucket.toFixed(6);
         let g = map.get(key);
-        if (!g) {
-            g = {
-                price: bucket, buy: 0, sell: 0,
-                whale_buy: 0, whale_sell: 0, retail_buy: 0, retail_sell: 0,
-                whale_trades: 0, whale_pull_chunks: 0,
-                volume: 0, trades: 0, bid_pulled: 0, ask_pulled: 0, pulled_qty: 0
-            };
-            map.set(key, g);
-        }
-        g.buy += (l.buy || 0);
-        g.sell += (l.sell || 0);
-        g.whale_buy += (l.whale_buy || 0);
-        g.whale_sell += (l.whale_sell || 0);
-        g.retail_buy += (l.retail_buy || 0);
-        g.retail_sell += (l.retail_sell || 0);
-        g.whale_trades += (l.whale_trades || 0);
-        g.whale_pull_chunks += (l.whale_pull_chunks || 0);
-        g.volume += (l.volume || 0);
-        g.trades += (l.trades || 0);
-
-        let bp = l.bid_pulled || 0;
-        let ap = l.ask_pulled || 0;
-        if (bp === 0 && ap === 0 && (l.pulled_qty || 0) > 0) {
-            if (l.price <= closePx) bp = l.pulled_qty;
-            else ap = l.pulled_qty;
-        }
-        g.bid_pulled += bp;
-        g.ask_pulled += ap;
+        if (!g) { g = { price: bucket, buy: 0, sell: 0, volume: 0, trades: 0, bid_pulled: 0, ask_pulled: 0, pulled_qty: 0 }; map.set(key, g); }
+        g.buy += (l.buy || 0); g.sell += (l.sell || 0); g.volume += (l.volume || 0); g.trades += (l.trades || 0);
+        let bp = l.bid_pulled || 0, ap = l.ask_pulled || 0;
+        if (bp === 0 && ap === 0 && (l.pulled_qty || 0) > 0) { if (l.price <= closePx) bp = l.pulled_qty; else ap = l.pulled_qty; }
+        g.bid_pulled += bp; g.ask_pulled += ap;
     });
-
-    const restCap = Math.max((liveRestBench || 15) * 4.5, 45);
-    const out = [];
+    const restCap = Math.max((liveRestBench || 15) * 4.5, 45), out = [];
     map.forEach(g => {
         if (g.volume <= 0 && g.bid_pulled <= 0 && g.ask_pulled <= 0) return;
-        const maxReasonablePull = Math.max(g.volume * 3.5, restCap);
-        if (g.bid_pulled > maxReasonablePull) g.bid_pulled = maxReasonablePull;
-        if (g.ask_pulled > maxReasonablePull) g.ask_pulled = maxReasonablePull;
+        const maxPull = Math.max(g.volume * 3.5, restCap);
+        g.bid_pulled = Math.min(g.bid_pulled, maxPull); g.ask_pulled = Math.min(g.ask_pulled, maxPull);
         g.pulled_qty = g.bid_pulled + g.ask_pulled;
         out.push(g);
     });
@@ -3308,204 +2388,26 @@ function _computeGroupFootprint(fpRaw, low, high, effStep, closePx, liveRestBenc
 }
 
 function getLiveRestingBenchmark(effStep, lastClose) {
-    const bidsArr = obData.bids || [];
-    const asksArr = obData.asks || [];
+    const bidsArr = obData.bids || [], asksArr = obData.asks || [];
     if (bidsArr.length === 0 && asksArr.length === 0) return 0;
-
-    const bucketMap = new Map();
-    const maxDist = effStep * 25;
-    bidsArr.forEach(b => {
-        if (Math.abs(b.price - lastClose) <= maxDist) {
-            const k = Math.floor(b.price / effStep + 1e-9);
-            bucketMap.set('B' + k, (bucketMap.get('B' + k) || 0) + b.quantity);
-        }
-    });
-    asksArr.forEach(a => {
-        if (Math.abs(a.price - lastClose) <= maxDist) {
-            const k = Math.floor(a.price / effStep + 1e-9);
-            bucketMap.set('A' + k, (bucketMap.get('A' + k) || 0) + a.quantity);
-        }
-    });
+    const bucketMap = new Map(), maxDist = effStep * 25;
+    bidsArr.forEach(b => { if (Math.abs(b.price - lastClose) <= maxDist) { const k = 'B' + Math.floor(b.price / effStep + 1e-9); bucketMap.set(k, (bucketMap.get(k) || 0) + b.quantity); } });
+    asksArr.forEach(a => { if (Math.abs(a.price - lastClose) <= maxDist) { const k = 'A' + Math.floor(a.price / effStep + 1e-9); bucketMap.set(k, (bucketMap.get(k) || 0) + a.quantity); } });
     const vals = Array.from(bucketMap.values()).filter(v => v > 0);
-    if (vals.length === 0) return 0;
-    return vals.reduce((a, b) => a + b, 0) / vals.length;
+    return vals.length === 0 ? 0 : vals.reduce((a, b) => a + b, 0) / vals.length;
 }
 
-function updateMacroMarketDecision(avgFlowVol, effStep, baselineLotSize, nakedPocs, heavyLvlBenchmark, liveRestBench) {
-    if (!candles || candles.length < 3) return;
-
-    const sample = candles.slice(-20);
-    const last = sample[sample.length - 1];
-    const first = sample[0];
+function updateFlowBenchmarks(avgFlowVol, heavyLvlBenchmark, liveRestBench) {
+    if (!candles || candles.length < 2) return { totalCvd: 0 };
+    const sample = candles.slice(-20), last = sample[sample.length - 1];
     const curRvol = (last.volume || 0) / avgFlowVol;
-
     document.getElementById('bmAvg').innerText = `Avg:${fmt(avgFlowVol)}`;
     document.getElementById('bmHeavy').innerText = `HeavyL:>${fmt(heavyLvlBenchmark)}`;
     document.getElementById('bmLvl').innerText = `RestBook:${fmt(liveRestBench)}`;
     document.getElementById('bmCur').innerText = `Cur:${fmt(last.volume)}(${curRvol.toFixed(1)}x)`;
     document.getElementById('bmCur').style.color = curRvol >= 1.3 ? '#00e676' : '#d1d4dc';
-
-    let macroHigh = -Infinity, macroLow = Infinity, sumCandleRanges = 0;
-    let totalCvd = 0, pocUpSteps = 0, pocDownSteps = 0;
-    let macroBidAbsorbs = 0, macroAskAbsorbs = 0;
-    let macroBullDisps = 0, macroBearDisps = 0;
-    let macroBidPulled = 0, macroAskPulled = 0;
-
-    sample.forEach((c, idx) => {
-        if (c.high > macroHigh) macroHigh = c.high;
-        if (c.low < macroLow) macroLow = c.low;
-        sumCandleRanges += Math.max(c.high - c.low, rawStep);
-        totalCvd += (c.delta || 0);
-
-        if (idx > 0 && c.poc && sample[idx - 1].poc) {
-            if (c.poc > sample[idx - 1].poc) pocUpSteps++;
-            else if (c.poc < sample[idx - 1].poc) pocDownSteps++;
-        }
-
-        const fpGrouped = groupFootprint(c.footprint, c.low, c.high, effStep, c.close, liveRestBench);
-        const activeCells = fpGrouped.filter(x => x.volume > 0);
-        const cAvgV = Math.max(activeCells.length > 0 ? (c.volume || 1) / activeCells.length : 1, (avgFlowVol / 12.0) * 0.85);
-        const cHeavyCut = Math.max(cAvgV * 1.55, heavyLvlBenchmark * 0.85);
-        const cSpan = Math.max(c.high - c.low, effStep);
-        const lowerSwingTop = c.low + cSpan * 0.42;
-        const upperSwingBot = c.high - cSpan * 0.42;
-
-        for (let i = 0; i < fpGrouped.length; i++) {
-            const l = fpGrouped[i];
-            const sv = l.sell || 0, bv = l.buy || 0;
-            const bp = l.bid_pulled || 0, ap = l.ask_pulled || 0;
-
-            let clusSell = sv, clusBuy = bv;
-            if (i > 0 && Math.abs(fpGrouped[i - 1].price - l.price) <= effStep * 1.5) {
-                clusSell += (fpGrouped[i - 1].sell || 0);
-                clusBuy += (fpGrouped[i - 1].buy || 0);
-            }
-            if (i + 1 < fpGrouped.length && Math.abs(fpGrouped[i + 1].price - l.price) <= effStep * 1.5) {
-                clusSell += (fpGrouped[i + 1].sell || 0);
-                clusBuy += (fpGrouped[i + 1].buy || 0);
-            }
-            const clusTot = clusSell + clusBuy;
-            const clusBPct = clusTot > 0 ? (clusSell / clusTot) * 100 : 0;
-            const clusAPct = clusTot > 0 ? (clusBuy / clusTot) * 100 : 0;
-
-            macroBidPulled += bp;
-            macroAskPulled += ap;
-
-            let macroBidValid = last.close >= l.price - effStep * 3.5;
-            let macroAskValid = last.close <= l.price + effStep * 3.5;
-            for (let m = idx + 1; m < sample.length - 1; m++) {
-                if (sample[m].close < l.price - effStep * 0.25) macroBidValid = false;
-                if (sample[m].close > l.price + effStep * 0.25) macroAskValid = false;
-            }
-            const isBidAbs = macroBidValid && l.price <= lowerSwingTop && clusSell >= cHeavyCut * 1.3 && clusBPct >= 58 && c.close > l.price + effStep * 0.4;
-            const isAskAbs = macroAskValid && l.price >= upperSwingBot && clusBuy >= cHeavyCut * 1.3 && clusAPct >= 58 && c.close < l.price - effStep * 0.4;
-            
-
-            if (isBidAbs) macroBidAbsorbs++;
-            if (isAskAbs) macroAskAbsorbs++;
-
-            if (!isAskAbs && bv > sv * 2.5 && bv >= cHeavyCut && c.close > l.price + effStep * 0.3 && c.close > c.open) macroBullDisps++;
-            if (!isBidAbs && sv > bv * 2.5 && sv >= cHeavyCut && c.close < l.price - effStep * 0.3 && c.close < c.open) macroBearDisps++;
-        }
-    });
-
-    const netPriceMove = last.close - first.open;
-    const efficiency = Math.abs(netPriceMove) / Math.max(sumCandleRanges, rawStep);
-    const macroPullDelta = macroBidPulled - macroAskPulled;
-
-    let instBuildupPts = 0;
-    let macroNotes = [];
-
-    if (macroBidAbsorbs > macroAskAbsorbs) {
-        instBuildupPts += Math.min(30, 14 + (macroBidAbsorbs - macroAskAbsorbs) * 4);
-        macroNotes.push(`🧊BidAbs(${macroBidAbsorbs}v${macroAskAbsorbs})`);
-    } else if (macroAskAbsorbs > macroBidAbsorbs) {
-        instBuildupPts -= Math.min(30, 14 + (macroAskAbsorbs - macroBidAbsorbs) * 4);
-        macroNotes.push(`🧊AskAbs(${macroAskAbsorbs}v${macroBidAbsorbs})`);
-    }
-
-    if (macroBullDisps > macroBearDisps) {
-        instBuildupPts += Math.min(24, 10 + (macroBullDisps - macroBearDisps) * 4);
-        macroNotes.push(`⚡BullDisp(${macroBullDisps}v${macroBearDisps})`);
-    } else if (macroBearDisps > macroBullDisps) {
-        instBuildupPts -= Math.min(24, 10 + (macroBearDisps - macroBullDisps) * 4);
-        macroNotes.push(`⚡BearDisp(${macroBearDisps}v${macroBullDisps})`);
-    }
-
-    if (macroPullDelta < -avgFlowVol * 0.15) {
-        instBuildupPts += 18;
-        macroNotes.push(`AskWallPulled(PΔ${fmt(macroPullDelta)})`);
-    } else if (macroPullDelta > avgFlowVol * 0.15) {
-        instBuildupPts -= 18;
-        macroNotes.push(`BidWallPulled(PΔ+${fmt(macroPullDelta)})`);
-    }
-
-    if (pocUpSteps > pocDownSteps) {
-        instBuildupPts += 16;
-        macroNotes.push(`POC-Up(${pocUpSteps}↑)`);
-    } else if (pocDownSteps > pocUpSteps) {
-        instBuildupPts -= 16;
-        macroNotes.push(`POC-Dn(${pocDownSteps}↓)`);
-    }
-
-    if (totalCvd > 0 && (netPriceMove >= 0 || macroBidAbsorbs > macroAskAbsorbs)) {
-        instBuildupPts += 12;
-        macroNotes.push(`CVD+${fmt(totalCvd)}`);
-    } else if (totalCvd < 0 && (netPriceMove <= 0 || macroAskAbsorbs > macroBidAbsorbs)) {
-        instBuildupPts -= 12;
-        macroNotes.push(`CVD${fmt(totalCvd)}`);
-    }
-
-    // Strict Contradiction Veto: Passive Absorption + Displacement always wins over raw CVD/POC
-    if (instBuildupPts > 0 && macroAskAbsorbs > macroBidAbsorbs && macroBearDisps >= macroBullDisps) {
-        instBuildupPts = -20;
-    } else if (instBuildupPts < 0 && macroBidAbsorbs > macroAskAbsorbs && macroBullDisps >= macroBearDisps) {
-        instBuildupPts = 20;
-    }
-
-    const vBox = document.getElementById('masterVerdictBox');
-    const vTitle = document.getElementById('masterVerdictTitle');
-    const vReasons = document.getElementById('masterVerdictReasons');
-    const netMacro = instBuildupPts;
-    const isCoilingCluster = efficiency < 0.22;
-
-    if (isCoilingCluster && Math.abs(netMacro) >= 18) {
-        if (netMacro > 0) {
-            vBox.style.background = 'rgba(0, 229, 255, 0.18)';
-            vBox.style.borderColor = '#00e5ff';
-            vTitle.style.color = '#00e5ff';
-            vTitle.innerText = `🏦 [${tf.toUpperCase()} CLUSTER BUILDUP]: PASSIVE BID ACCUMULATION (Score:+${netMacro}) ➔ WATCH LOW-SWEEP OR BREAKOUT!`;
-        } else {
-            vBox.style.background = 'rgba(255, 145, 0, 0.20)';
-            vBox.style.borderColor = '#ff9100';
-            vTitle.style.color = '#ffab00';
-            vTitle.innerText = `🏦 [${tf.toUpperCase()} CLUSTER BUILDUP]: PASSIVE ASK DISTRIBUTION (Score:${netMacro}) ➔ WATCH HIGH-SWEEP OR BREAKDOWN!`;
-        }
-        vReasons.innerText = macroNotes.slice(0, 4).join(' | ');
-    } else if (netMacro >= 22) {
-        vBox.style.background = 'rgba(0, 200, 83, 0.18)';
-        vBox.style.borderColor = '#00e676';
-        vTitle.style.color = '#00e676';
-        vTitle.innerText = `🟢 [${tf.toUpperCase()} MACRO]: INSTITUTIONAL BULLISH ORDERFLOW (Score:+${netMacro})`;
-        vReasons.innerText = macroNotes.slice(0, 4).join(' | ');
-    } else if (netMacro <= -22) {
-        vBox.style.background = 'rgba(255, 23, 68, 0.18)';
-        vBox.style.borderColor = '#ff5252';
-        vTitle.style.color = '#ff5252';
-        vTitle.innerText = `🔴 [${tf.toUpperCase()} MACRO]: INSTITUTIONAL BEARISH ORDERFLOW (Score:${netMacro})`;
-        vReasons.innerText = macroNotes.slice(0, 4).join(' | ');
-    } else {
-        vBox.style.background = 'rgba(38, 50, 56, 0.85)';
-        vBox.style.borderColor = '#90a4ae';
-        vTitle.style.color = '#eceff1';
-        vTitle.innerText = `⚖️ [${tf.toUpperCase()} CLUSTER]: NEUTRAL EQUILIBRIUM — WAITING FOR LIQUIDITY SWEEP`;
-        vReasons.innerText = macroNotes.slice(0, 4).join(' | ');
-    }
-
-    return {
-        netMacro, isCoilingCluster, totalCvd, macroPullDelta,
-        macroBidAbsorbs, macroAskAbsorbs, macroBullDisps, macroBearDisps, macroNotes
-    };
+    const totalCvd = sample.reduce((s, c) => s + (c.delta || 0), 0);
+    return { totalCvd };
 }
 
 function drawLoop() {
@@ -3570,24 +2472,14 @@ function drawAll() {
                 for (let j = i + 1; j < candles.length; j++) {
                     if (candles[j].high > hiLvl.price + rawStep * 0.2) { sweptHi = true; break; }
                 }
-                if (!sweptHi) {
-                    unfinishedLevels.push({
-                        price: hiLvl.price, startIdx: i, type: 'UB-HIGH',
-                        buy: hiLvl.buy, sell: hiLvl.sell
-                    });
-                }
+                if (!sweptHi) unfinishedLevels.push({ price: hiLvl.price, startIdx: i, type: 'UB-HIGH', buy: hiLvl.buy, sell: hiLvl.sell });
             }
             if (loLvl && (loLvl.buy || 0) >= minUbSideVol && (loLvl.sell || 0) >= minUbSideVol) {
                 let sweptLo = false;
                 for (let j = i + 1; j < candles.length; j++) {
                     if (candles[j].low < loLvl.price - rawStep * 0.2) { sweptLo = true; break; }
                 }
-                if (!sweptLo) {
-                    unfinishedLevels.push({
-                        price: loLvl.price, startIdx: i, type: 'UB-LOW',
-                        buy: loLvl.buy, sell: loLvl.sell
-                    });
-                }
+                if (!sweptLo) unfinishedLevels.push({ price: loLvl.price, startIdx: i, type: 'UB-LOW', buy: loLvl.buy, sell: loLvl.sell });
             }
         }
     }
@@ -3603,8 +2495,7 @@ function drawAll() {
 
     if (minP === null || maxP === null) {
         let lo = Infinity, hi = -Infinity;
-        const focusSet = vis.slice(0, Math.min(vis.length, isMobile ? 2 : 4));
-        focusSet.forEach(({ c }) => {
+        vis.slice(0, Math.min(vis.length, isMobile ? 2 : 4)).forEach(({ c }) => {
             if (c.low < lo) lo = c.low;
             if (c.high > hi) hi = c.high;
         });
@@ -3614,36 +2505,25 @@ function drawAll() {
     }
 
     const pSpan = Math.max(maxP - minP, rawStep);
-
     let mult = 1;
     if (tickMultMode === 'auto') {
         const maxRowsOnScreen = Math.max(10, Math.floor(chartH / 16));
         const rawRows = pSpan / rawStep;
         if (rawRows > maxRowsOnScreen) {
             const needed = rawRows / maxRowsOnScreen;
-            const niceSteps = [1, 2, 5, 10, 20, 25, 50, 100, 200, 500];
-            mult = niceSteps.find(s => s >= needed) || Math.ceil(needed);
+            mult = [1, 2, 5, 10, 20, 25, 50, 100, 200, 500].find(s => s >= needed) || Math.ceil(needed);
         }
     } else {
         mult = parseInt(tickMultMode, 10) || 1;
     }
 
     const lastC = candles[candles.length - 1];
-
     let calcMult = mult;
     if (tickMultMode === 'auto') {
         const ref4 = candles.slice(-4);
-        const refLo = Math.min(...ref4.map(x => x.low));
-        const refHi = Math.max(...ref4.map(x => x.high));
-        const refSpan = Math.max((refHi - refLo) * 1.26, rawStep * 10);
+        const refSpan = Math.max((Math.max(...ref4.map(x => x.high)) - Math.min(...ref4.map(x => x.low))) * 1.26, rawStep * 10);
         const rawRowsRef = refSpan / rawStep;
-        if (rawRowsRef > 24) {
-            const neededRef = rawRowsRef / 24;
-            const niceSteps = [1, 2, 5, 10, 20, 25, 50, 100, 200, 500];
-            calcMult = niceSteps.find(s => s >= neededRef) || Math.ceil(neededRef);
-        } else {
-            calcMult = 1;
-        }
+        calcMult = rawRowsRef > 24 ? ([1, 2, 5, 10, 20, 25, 50, 100, 200, 500].find(s => s >= rawRowsRef / 24) || Math.ceil(rawRowsRef / 24)) : 1;
     }
     const calcStep = rawStep * calcMult;
     const effStep = rawStep * mult;
@@ -3656,12 +2536,11 @@ function drawAll() {
         totalCalcVol += (c.volume || 0);
     });
     const tfAvgCellVol = Math.max(totalCalcVol / Math.max(totalCalcBuckets, 1), (avgFlowVol / 12.0) * 0.85);
-
     const heavyLvlBenchmark = liveRestBench > 0
         ? Math.max(tfAvgCellVol * 1.50, Math.min(tfAvgCellVol * 2.2, liveRestBench * 1.25))
         : tfAvgCellVol * 1.65;
 
-    const macroInfo = updateMacroMarketDecision(avgFlowVol, calcStep, baselineLotSize, nakedPocs, heavyLvlBenchmark, liveRestBench);
+    const macroInfo = updateFlowBenchmarks(avgFlowVol, heavyLvlBenchmark, liveRestBench);
 
     const pToY = p => chartH - ((p - minP) / pSpan) * chartH;
     const yToP = y => minP + ((chartH - y) / chartH) * pSpan;
@@ -3682,26 +2561,13 @@ function drawAll() {
         const py = pToY(np.price + effStep * 0.5);
         if (py < 14 || py > chartH - 14) return;
         const startX = Math.max(0, candleIdxToX(np.startIdx));
-
-        ctx.save();
-        ctx.strokeStyle = 'rgba(255, 235, 59, 0.65)';
-        ctx.lineWidth = 1.2;
-        ctx.setLineDash([5, 4]);
-        ctx.beginPath();
-        ctx.moveTo(startX, py);
-        ctx.lineTo(chartW, py);
-        ctx.stroke();
-        ctx.restore();
-
+        ctx.save(); ctx.strokeStyle = 'rgba(255, 235, 59, 0.65)'; ctx.lineWidth = 1.2; ctx.setLineDash([5, 4]);
+        ctx.beginPath(); ctx.moveTo(startX, py); ctx.lineTo(chartW, py); ctx.stroke(); ctx.restore();
         const lbl = `🟡 nPOC ${np.price.toFixed(dec)} (${fmt(np.vol)})`;
         ctx.font = 'bold 8.5px monospace';
         const tw = ctx.measureText(lbl).width + 8;
-        ctx.fillStyle = 'rgba(255, 235, 59, 0.92)';
-        ctx.fillRect(chartW - tw - 4, py - 7, tw, 14);
-        ctx.fillStyle = '#000';
-        ctx.textAlign = 'right';
-        ctx.textBaseline = 'middle';
-        ctx.fillText(lbl, chartW - 8, py);
+        ctx.fillStyle = 'rgba(255, 235, 59, 0.92)'; ctx.fillRect(chartW - tw - 4, py - 7, tw, 14);
+        ctx.fillStyle = '#000'; ctx.textAlign = 'right'; ctx.textBaseline = 'middle'; ctx.fillText(lbl, chartW - 8, py);
     });
 
     unfinishedLevels.slice(-8).forEach(ub => {
@@ -3710,469 +2576,223 @@ function drawAll() {
         if (py < 14 || py > chartH - 14) return;
         const startX = Math.max(0, candleIdxToX(ub.startIdx));
         const isHi = ub.type === 'UB-HIGH';
-        const col = isHi ? '#e040fb' : '#00e5ff';
-
-        ctx.save();
-        ctx.strokeStyle = col;
-        ctx.lineWidth = 1.5;
-        ctx.setLineDash([2, 3]);
-        ctx.beginPath();
-        ctx.moveTo(startX, py);
-        ctx.lineTo(chartW, py);
-        ctx.stroke();
-        ctx.restore();
-
+        ctx.save(); ctx.strokeStyle = isHi ? '#e040fb' : '#00e5ff'; ctx.lineWidth = 1.5; ctx.setLineDash([2, 3]);
+        ctx.beginPath(); ctx.moveTo(startX, py); ctx.lineTo(chartW, py); ctx.stroke(); ctx.restore();
         const lbl = `🎯 ${ub.type} ${ub.price.toFixed(dec)} (${fmt(ub.sell)}x${fmt(ub.buy)})`;
         ctx.font = 'bold 8.5px monospace';
         const tw = ctx.measureText(lbl).width + 8;
         ctx.fillStyle = isHi ? 'rgba(224, 64, 251, 0.92)' : 'rgba(0, 229, 255, 0.92)';
         ctx.fillRect(chartW - tw - 4, py - 7, tw, 14);
-        ctx.fillStyle = '#000';
-        ctx.textAlign = 'right';
-        ctx.textBaseline = 'middle';
-        ctx.fillText(lbl, chartW - 8, py);
+        ctx.fillStyle = '#000'; ctx.textAlign = 'right'; ctx.textBaseline = 'middle'; ctx.fillText(lbl, chartW - 8, py);
     });
 
     const timeBarTop = H - TIME_H;
-    ctx.fillStyle = '#11151f';
-    ctx.fillRect(0, timeBarTop, chartW, TIME_H);
-    ctx.strokeStyle = '#263147';
-    ctx.lineWidth = 1;
+    ctx.fillStyle = '#11151f'; ctx.fillRect(0, timeBarTop, chartW, TIME_H);
+    ctx.strokeStyle = '#263147'; ctx.lineWidth = 1;
     ctx.beginPath(); ctx.moveTo(0, timeBarTop); ctx.lineTo(chartW, timeBarTop); ctx.stroke();
-    let cvd = 0;
-    let hoveredCellInfo = null;
+
+    let cvd = 0, hoveredCellInfo = null;
 
     vis.slice().reverse().forEach(({ c, cx, idx }) => {
         cvd += (c.delta || 0);
-        const isUp = c.close >= c.open;
-        const col = isUp ? '#00e676' : '#ff5252';
-
-        const yH = pToY(c.high);
-        const yL = pToY(c.low);
-        const yO = pToY(c.open);
-        const yC = pToY(c.close);
-
-        const boxW = candleW * 0.94;
-        const boxL = cx - boxW / 2;
-        const boxR = cx + boxW / 2;
-        const spineX = cx;
+        const isUp = c.close >= c.open, col = isUp ? '#00e676' : '#ff5252';
+        const yH = pToY(c.high), yL = pToY(c.low), yO = pToY(c.open), yC = pToY(c.close);
+        const boxW = candleW * 0.94, boxL = cx - boxW / 2, boxR = cx + boxW / 2, spineX = cx;
 
         const fp = groupFootprint(c.footprint, c.low, c.high, effStep, c.close, liveRestBench);
         const tradedCells = fp.filter(x => x.volume > 0);
-
-        let maxV = 1, sumV = 0;
-        let pocBucketPrice = c.poc;
-        let maxBucketV = -1;
-
+        let maxV = 1, sumV = 0, pocBucketPrice = c.poc, maxBucketV = -1;
         tradedCells.forEach(l => {
             if (l.volume > maxV) maxV = l.volume;
             if (l.volume > maxBucketV) { maxBucketV = l.volume; pocBucketPrice = l.price; }
             sumV += l.volume;
         });
 
-        // Strict Session-Anchored Cutoffs (Dead low-volume candles can NEVER trigger fake institutional flags!)
         const avgV = Math.max(tradedCells.length > 0 ? sumV / tradedCells.length : tfAvgCellVol, tfAvgCellVol * 0.90);
         const effectiveHeavyAbsCut = Math.max(avgV * 1.75, heavyLvlBenchmark * 1.15);
         const effectiveDispCut = Math.max(avgV * 1.60, heavyLvlBenchmark * 1.05);
-
-        const baseRestRef = liveRestBench > 0 ? Math.max(liveRestBench, heavyLvlBenchmark) : heavyLvlBenchmark;
-        const effectiveHeavyPullQty = Math.max(baseRestRef * 1.05, avgV * 1.25);
+        const effectiveHeavyPullQty = Math.max((liveRestBench > 0 ? Math.max(liveRestBench, heavyLvlBenchmark) : heavyLvlBenchmark) * 1.05, avgV * 1.25);
 
         if (c.vah != null && c.val != null) {
-            const yVah = pToY(c.vah + effStep * 0.5);
-            const yVal = pToY(c.val - effStep * 0.5);
-            ctx.fillStyle = 'rgba(41, 182, 246, 0.05)';
-            ctx.fillRect(boxL, yVah, boxW, Math.max(2, yVal - yVah));
-            ctx.strokeStyle = '#29b6f6';
-            ctx.lineWidth = 1;
-            ctx.beginPath();
-            ctx.moveTo(boxL, yVah); ctx.lineTo(boxR, yVah);
-            ctx.moveTo(boxL, yVal); ctx.lineTo(boxR, yVal);
-            ctx.stroke();
+            const yVah = pToY(c.vah + effStep * 0.5), yVal = pToY(c.val - effStep * 0.5);
+            ctx.fillStyle = 'rgba(41, 182, 246, 0.05)'; ctx.fillRect(boxL, yVah, boxW, Math.max(2, yVal - yVah));
+            ctx.strokeStyle = '#29b6f6'; ctx.lineWidth = 1;
+            ctx.beginPath(); ctx.moveTo(boxL, yVah); ctx.lineTo(boxR, yVah); ctx.moveTo(boxL, yVal); ctx.lineTo(boxR, yVal); ctx.stroke();
         }
 
         const barX = boxL + 3;
-        ctx.strokeStyle = col;
-        ctx.lineWidth = 2;
+        ctx.strokeStyle = col; ctx.lineWidth = 2;
         ctx.beginPath(); ctx.moveTo(barX, yH); ctx.lineTo(barX, yL); ctx.stroke();
-        ctx.fillStyle = col;
-        ctx.fillRect(barX - 3, Math.min(yO, yC), 6, Math.max(Math.abs(yC - yO), 2));
-
-        ctx.strokeStyle = '#262c3d';
-        ctx.lineWidth = 1;
+        ctx.fillStyle = col; ctx.fillRect(barX - 3, Math.min(yO, yC), 6, Math.max(Math.abs(yC - yO), 2));
+        ctx.strokeStyle = '#262c3d'; ctx.lineWidth = 1;
         ctx.beginPath(); ctx.moveTo(spineX, yH); ctx.lineTo(spineX, yL); ctx.stroke();
 
-        const halfW = (boxW - 10) * 0.5;
-        const canPrint = candleW >= 65 && rowH >= 10;
-
-        let topSummary = null;
-        let botSummary = null;
-        let cBidPullSum = 0, cAskPullSum = 0;
-        let dispBuyCount = 0, dispSellCount = 0;
-        const cRange = Math.max(c.high - c.low, rawStep * 0.5);
-        const closePos = (c.close - c.low) / cRange;
-        const lowerClusterTop = c.low + cRange * 0.45;
-        const upperClusterBot = c.high - cRange * 0.45;
+        const halfW = (boxW - 10) * 0.5, canPrint = candleW >= 65 && rowH >= 10;
+        let topSummary = null, botSummary = null, cBidPullSum = 0, cAskPullSum = 0, dispBuyCount = 0, dispSellCount = 0;
+        const cRange = Math.max(c.high - c.low, rawStep * 0.5), closePos = (c.close - c.low) / cRange;
 
         fp.forEach((l, rowIdx) => {
             const py = pToY(l.price + effStep * 0.5);
-            const sellV = l.sell || 0;
-            const buyV = l.buy || 0;
-            const totV = l.volume || 0;
-            const bPull = l.bid_pulled || 0;
-            const aPull = l.ask_pulled || 0;
-
-            cBidPullSum += bPull;
-            cAskPullSum += aPull;
-
+            const sellV = l.sell || 0, buyV = l.buy || 0, totV = l.volume || 0, bPull = l.bid_pulled || 0, aPull = l.ask_pulled || 0;
+            cBidPullSum += bPull; cAskPullSum += aPull;
             if (totV <= 0 && bPull <= 0 && aPull <= 0) return;
 
             let clusSell = sellV, clusBuy = buyV;
-            if (rowIdx > 0 && Math.abs(fp[rowIdx - 1].price - l.price) <= effStep * 1.5) {
-                clusSell += (fp[rowIdx - 1].sell || 0);
-                clusBuy += (fp[rowIdx - 1].buy || 0);
-            }
-            if (rowIdx + 1 < fp.length && Math.abs(fp[rowIdx + 1].price - l.price) <= effStep * 1.5) {
-                clusSell += (fp[rowIdx + 1].sell || 0);
-                clusBuy += (fp[rowIdx + 1].buy || 0);
-            }
+            if (rowIdx > 0 && Math.abs(fp[rowIdx - 1].price - l.price) <= effStep * 1.5) { clusSell += (fp[rowIdx - 1].sell || 0); clusBuy += (fp[rowIdx - 1].buy || 0); }
+            if (rowIdx + 1 < fp.length && Math.abs(fp[rowIdx + 1].price - l.price) <= effStep * 1.5) { clusSell += (fp[rowIdx + 1].sell || 0); clusBuy += (fp[rowIdx + 1].buy || 0); }
             const clusTot = clusSell + clusBuy;
             const clusBPct = clusTot > 0 ? Math.round((clusSell / clusTot) * 100) : 0;
             const clusAPct = clusTot > 0 ? Math.round((clusBuy / clusTot) * 100) : 0;
-
-            const trd = Math.max(l.trades || 1, 1);
-            const lvlLotSize = totV / trd;
-            const lotRatio = lvlLotSize / baselineLotSize;
-
+            const trd = Math.max(l.trades || 1, 1), lvlLotSize = totV / trd, lotRatio = lvlLotSize / baselineLotSize;
             const lvlPullDelta = bPull - aPull;
             const bPullPct = bPull > 0 ? Math.round((bPull / (bPull + sellV)) * 100) : 0;
             const aPullPct = aPull > 0 ? Math.round((aPull / (aPull + buyV)) * 100) : 0;
             const bAbsPct = totV > 0 ? Math.round((sellV / totV) * 100) : 0;
             const aAbsPct = totV > 0 ? Math.round((buyV / totV) * 100) : 0;
 
-            // 1. STRICT SNIPER PASSIVE ABSORPTION (Bottom/Top 32% Extreme + >=65% Dominance + Real Shift Away!)
-            const strictAbsCut = Math.max(effectiveHeavyAbsCut * 1.25, heavyLvlBenchmark * 1.40);
-            const isStealthChurnLvl = clusTot >= Math.max(avgV * 3.4, heavyLvlBenchmark * 1.85) && clusBPct >= 43 && clusAPct >= 43;
-            const strictBidZone = c.low + cRange * 0.32;
-            const strictAskZone = c.high - cRange * 0.32;
-
-            const inBidCluster = l.price <= strictBidZone;
-            const bidClusterShifted = c.close > l.price + effStep * 1.0 && (c.close >= c.open || closePos >= 0.55);
+            const strictAbsCut = Math.max(effectiveHeavyAbsCut * 1.15, heavyLvlBenchmark * 1.25);
+            const isStealthChurnLvl = clusTot >= Math.max(avgV * 3.2, heavyLvlBenchmark * 1.75) && clusBPct >= 43 && clusAPct >= 43;
+            const inBidCluster = l.price <= (c.low + cRange * 0.36);
+            const bidClusterShifted = c.close > l.price + effStep * 0.8 && (c.close >= c.open || closePos >= 0.52);
             let bidAbsType = null;
-            if (inBidCluster && bidClusterShifted && ((sellV >= strictAbsCut && bAbsPct >= 66) || (clusSell >= strictAbsCut * 1.75 && clusBPct >= 65 && sellV >= heavyLvlBenchmark) || isStealthChurnLvl)) {
+            if (inBidCluster && bidClusterShifted && ((sellV >= strictAbsCut && bAbsPct >= 62) || (clusSell >= strictAbsCut * 1.65 && clusBPct >= 62 && sellV >= heavyLvlBenchmark) || isStealthChurnLvl)) {
                 bidAbsType = 'heavy';
                 if (!botSummary || sellV > botSummary.val) botSummary = { type: 'ABS', val: sellV, pct: Math.max(bAbsPct, clusBPct) };
             }
 
-            const inAskCluster = l.price >= strictAskZone;
-            const askClusterShifted = c.close < l.price - effStep * 1.0 && (c.close <= c.open || closePos <= 0.45);
+            const inAskCluster = l.price >= (c.high - cRange * 0.36);
+            const askClusterShifted = c.close < l.price - effStep * 0.8 && (c.close <= c.open || closePos <= 0.48);
             let askAbsType = null;
-            if (inAskCluster && askClusterShifted && ((buyV >= strictAbsCut && aAbsPct >= 66) || (clusBuy >= strictAbsCut * 1.75 && clusAPct >= 65 && buyV >= heavyLvlBenchmark) || isStealthChurnLvl)) {
+            if (inAskCluster && askClusterShifted && ((buyV >= strictAbsCut && aAbsPct >= 62) || (clusBuy >= strictAbsCut * 1.65 && clusAPct >= 62 && buyV >= heavyLvlBenchmark) || isStealthChurnLvl)) {
                 askAbsType = 'heavy';
                 if (!topSummary || buyV > topSummary.val) topSummary = { type: 'ABS', val: buyV, pct: Math.max(aAbsPct, clusAPct) };
             }
 
-            // 2. AGGRESSIVE DISPLACEMENT SWEEP (Heavy one-sided volume that actually breaks & closes beyond the level!)
-            const sellImb = sellV > buyV * 2.5 && sellV > 0;
-            const buyImb = buyV > sellV * 2.5 && buyV > 0;
+            const sellImb = sellV > buyV * 2.5 && sellV > 0, buyImb = buyV > sellV * 2.5 && buyV > 0;
             const isBullDispSweep = !askAbsType && buyImb && buyV >= effectiveDispCut && c.close > l.price + effStep * 0.3 && c.close > c.open;
             const isBearDispSweep = !bidAbsType && sellImb && sellV >= effectiveDispCut && c.close < l.price - effStep * 0.3 && c.close < c.open;
-
             if (isBullDispSweep) dispBuyCount++;
             if (isBearDispSweep) dispSellCount++;
 
-            let bidPullType = (bPull >= effectiveHeavyPullQty && bPullPct >= 55) ? 'heavy' : null;
-            let askPullType = (aPull >= effectiveHeavyPullQty && aPullPct >= 55) ? 'heavy' : null;
-
+            const bidPullType = (bPull >= effectiveHeavyPullQty && bPullPct >= 55) ? 'heavy' : null;
+            const askPullType = (aPull >= effectiveHeavyPullQty && aPullPct >= 55) ? 'heavy' : null;
             if (py < -20 || py > chartH + 10) return;
 
-            const cellH = Math.max(rowH - 1, 2);
-            const topY = py - cellH * 0.5;
-
+            const cellH = Math.max(rowH - 1, 2), topY = py - cellH * 0.5;
             if (proViewMode) {
-                if (bidAbsType === 'heavy') {
-                    ctx.fillStyle = 'rgba(0, 229, 255, 0.24)';
-                    ctx.fillRect(spineX - halfW, topY, halfW, cellH);
-                } else if (bidPullType === 'heavy' && lvlPullDelta > 0) {
-                    ctx.fillStyle = 'rgba(255, 64, 129, 0.22)';
-                    ctx.fillRect(spineX - halfW, topY, halfW, cellH);
-                }
-
-                if (askAbsType === 'heavy') {
-                    ctx.fillStyle = 'rgba(255, 145, 0, 0.26)';
-                    ctx.fillRect(spineX, topY, halfW, cellH);
-                } else if (askPullType === 'heavy' && lvlPullDelta < 0) {
-                    ctx.fillStyle = 'rgba(224, 64, 251, 0.22)';
-                    ctx.fillRect(spineX, topY, halfW, cellH);
-                }
+                if (bidAbsType === 'heavy') { ctx.fillStyle = 'rgba(0, 229, 255, 0.24)'; ctx.fillRect(spineX - halfW, topY, halfW, cellH); }
+                else if (bidPullType === 'heavy' && lvlPullDelta > 0) { ctx.fillStyle = 'rgba(255, 64, 129, 0.22)'; ctx.fillRect(spineX - halfW, topY, halfW, cellH); }
+                if (askAbsType === 'heavy') { ctx.fillStyle = 'rgba(255, 145, 0, 0.26)'; ctx.fillRect(spineX, topY, halfW, cellH); }
+                else if (askPullType === 'heavy' && lvlPullDelta < 0) { ctx.fillStyle = 'rgba(224, 64, 251, 0.22)'; ctx.fillRect(spineX, topY, halfW, cellH); }
             }
-
-            const sellRatio = Math.min(1, sellV / maxV);
-            const buyRatio = Math.min(1, buyV / maxV);
 
             ctx.fillStyle = sellImb ? 'rgba(255, 23, 68, 0.55)' : 'rgba(242, 54, 69, 0.25)';
-            ctx.fillRect(spineX - halfW * sellRatio, topY, halfW * sellRatio, cellH);
-
+            ctx.fillRect(spineX - halfW * Math.min(1, sellV / maxV), topY, halfW * Math.min(1, sellV / maxV), cellH);
             ctx.fillStyle = buyImb ? 'rgba(0, 230, 118, 0.55)' : 'rgba(8, 153, 129, 0.25)';
-            ctx.fillRect(spineX, topY, halfW * buyRatio, cellH);
+            ctx.fillRect(spineX, topY, halfW * Math.min(1, buyV / maxV), cellH);
 
             const isPoc = pocBucketPrice != null && Math.abs(l.price - pocBucketPrice) < effStep * 0.4;
-            if (isPoc) {
-                ctx.strokeStyle = '#ffeb3b';
-                ctx.lineWidth = 1.5;
-                ctx.strokeRect(spineX - halfW, topY, halfW * 2, cellH);
-            }
+            if (isPoc) { ctx.strokeStyle = '#ffeb3b'; ctx.lineWidth = 1.5; ctx.strokeRect(spineX - halfW, topY, halfW * 2, cellH); }
 
             if (curX >= boxL && curX <= boxR && curY >= topY && curY <= topY + cellH) {
                 let rowRole = '⚪ NORMAL FLOW';
-                if (bidAbsType === 'heavy') rowRole = '🧊 PASSIVE BID ABSORPTION (SELLERS TRAPPED ➔ BULLISH)';
-                else if (askAbsType === 'heavy') rowRole = '🧊 PASSIVE ASK ABSORPTION (BUYERS CAPPED ➔ BEARISH)';
-                else if (isBullDispSweep) rowRole = '⚡ AGGRESSIVE BUY DISPLACEMENT SWEEP (BULLISH)';
-                else if (isBearDispSweep) rowRole = '⚡ AGGRESSIVE SELL DISPLACEMENT SWEEP (BEARISH)';
-
-                hoveredCellInfo = {
-                    price: l.price, sellV, buyV,
-                    bPull, aPull, lvlPullDelta,
-                    bPullPct, aPullPct, bAbsPct, aAbsPct,
-                    trades: trd, lvlLotSize, lotRatio, rowRole
-                };
-                ctx.strokeStyle = '#ffffff';
-                ctx.lineWidth = 1;
-                ctx.strokeRect(spineX - halfW, topY, halfW * 2, cellH);
+                if (bidAbsType === 'heavy') rowRole = '🧊 PASSIVE BID ABSORPTION (BULLISH)';
+                else if (askAbsType === 'heavy') rowRole = '🧊 PASSIVE ASK ABSORPTION (BEARISH)';
+                else if (isBullDispSweep) rowRole = '⚡ BUY DISPLACEMENT SWEEP';
+                else if (isBearDispSweep) rowRole = '⚡ SELL DISPLACEMENT SWEEP';
+                hoveredCellInfo = { price: l.price, sellV, buyV, bPull, aPull, lvlPullDelta, bPullPct, aPullPct, bAbsPct, aAbsPct, trades: trd, lvlLotSize, lotRatio, rowRole };
+                ctx.strokeStyle = '#ffffff'; ctx.lineWidth = 1; ctx.strokeRect(spineX - halfW, topY, halfW * 2, cellH);
             }
 
             if (canPrint) {
                 ctx.textBaseline = 'middle';
-                // NO FAKE DIAMONDS! Only mark verified Passive Absorption (🛡️) or True Displacement Sweep (⚡)
                 const leftMark = proViewMode ? (bidAbsType === 'heavy' ? '🛡️' : (isBearDispSweep ? '⚡' : '')) : '';
                 const rightMark = proViewMode ? (askAbsType === 'heavy' ? '🛡️' : (isBullDispSweep ? '⚡' : '')) : '';
-
                 ctx.font = (sellImb || isPoc || leftMark) ? 'bold 9.5px monospace' : '9.5px monospace';
                 ctx.fillStyle = bidAbsType === 'heavy' ? '#00e5ff' : (isBearDispSweep ? '#ffd700' : (sellImb ? '#ff5252' : (isPoc ? '#ffeb3b' : '#e0e3eb')));
-                ctx.textAlign = 'right';
-                ctx.fillText(`${leftMark}${fmt(sellV)}`, spineX - 4, py);
+                ctx.textAlign = 'right'; ctx.fillText(`${leftMark}${fmt(sellV)}`, spineX - 4, py);
 
                 ctx.font = (buyImb || isPoc || rightMark) ? 'bold 9.5px monospace' : '9.5px monospace';
                 ctx.fillStyle = askAbsType === 'heavy' ? '#ff9100' : (isBullDispSweep ? '#ffd700' : (buyImb ? '#00e676' : (isPoc ? '#ffeb3b' : '#e0e3eb')));
-                ctx.textAlign = 'left';
-                ctx.fillText(`${fmt(buyV)}${rightMark}`, spineX + 4, py);
+                ctx.textAlign = 'left'; ctx.fillText(`${fmt(buyV)}${rightMark}`, spineX + 4, py);
 
                 if (proViewMode && candleW >= 185) {
-                    let leftTag = '';
-                    let leftCol = '#00e5ff';
-                    if (bidAbsType === 'heavy') { leftTag = `B-ABS:${bAbsPct}%`; leftCol = '#00e5ff'; }
-                    else if (bidPullType === 'heavy') { leftTag = `BP:${fmt(bPull)}`; leftCol = '#ff4081'; }
-                    if (leftTag) {
-                        ctx.font = 'bold 7.5px monospace';
-                        ctx.fillStyle = leftCol;
-                        ctx.textAlign = 'left';
-                        ctx.fillText(leftTag, boxL + 5, py);
-                    }
-
-                    let rightTag = '';
-                    let rightCol = '#ff9100';
-                    if (askAbsType === 'heavy') { rightTag = `A-ABS:${aAbsPct}%`; rightCol = '#ff9100'; }
-                    else if (askPullType === 'heavy') { rightTag = `AP:${fmt(aPull)}`; rightCol = '#e040fb'; }
-                    else if (isPoc) { rightTag = 'POC'; rightCol = '#ffeb3b'; }
-                    if (rightTag) {
-                        ctx.font = 'bold 7.5px monospace';
-                        ctx.fillStyle = rightCol;
-                        ctx.textAlign = 'right';
-                        ctx.fillText(rightTag, boxR - 3, py);
-                    }
+                    if (bidAbsType === 'heavy') { ctx.font = 'bold 7.5px monospace'; ctx.fillStyle = '#00e5ff'; ctx.textAlign = 'left'; ctx.fillText(`B-ABS:${bAbsPct}%`, boxL + 5, py); }
+                    else if (bidPullType === 'heavy') { ctx.font = 'bold 7.5px monospace'; ctx.fillStyle = '#ff4081'; ctx.textAlign = 'left'; ctx.fillText(`BP:${fmt(bPull)}`, boxL + 5, py); }
+                    if (askAbsType === 'heavy') { ctx.font = 'bold 7.5px monospace'; ctx.fillStyle = '#ff9100'; ctx.textAlign = 'right'; ctx.fillText(`A-ABS:${aAbsPct}%`, boxR - 3, py); }
+                    else if (askPullType === 'heavy') { ctx.font = 'bold 7.5px monospace'; ctx.fillStyle = '#e040fb'; ctx.textAlign = 'right'; ctx.fillText(`AP:${fmt(aPull)}`, boxR - 3, py); }
+                    else if (isPoc) { ctx.font = 'bold 7.5px monospace'; ctx.fillStyle = '#ffeb3b'; ctx.textAlign = 'right'; ctx.fillText('POC', boxR - 3, py); }
                 }
             }
         });
 
-        const cVol = c.volume || 0;
-        const rvol = cVol / avgFlowVol;
-        const mktBuyPct = cVol > 0 ? Math.round(((c.buy_volume || 0) / cVol) * 100) : 50;
-        const mktSellPct = 100 - mktBuyPct;
-        const bodySize = Math.abs(c.close - c.open);
-        const upperWick = c.high - Math.max(c.open, c.close);
-        const lowerWick = Math.min(c.open, c.close) - c.low;
-
-        // Check how Old Swing High / Old Swing Low Liquidity was treated!
-        let prevSwingHigh = -Infinity, prevSwingLow = Infinity;
-        for (let k = Math.max(0, idx - 6); k < idx; k++) {
-            if (candles[k].high > prevSwingHigh) prevSwingHigh = candles[k].high;
-            if (candles[k].low < prevSwingLow) prevSwingLow = candles[k].low;
-        }
-        const sweptSwingHigh = idx > 0 && c.high > prevSwingHigh;
-        const sweptSwingLow = idx > 0 && c.low < prevSwingLow;
-
+        const cVol = c.volume || 0, rvol = cVol / avgFlowVol;
+        const mktBuyPct = cVol > 0 ? Math.round(((c.buy_volume || 0) / cVol) * 100) : 50, mktSellPct = 100 - mktBuyPct;
         const candlePullDelta = cBidPullSum - cAskPullSum;
         const cBpPct = cBidPullSum > 0 ? Math.round((cBidPullSum / (cBidPullSum + (c.sell_volume || 1))) * 100) : 0;
         const cApPct = cAskPullSum > 0 ? Math.round((cAskPullSum / (cAskPullSum + (c.buy_volume || 1))) * 100) : 0;
 
-        let pullDeltaLine = `10sBP:${fmt(cBidPullSum)}(${cBpPct}%) AP:${fmt(cAskPullSum)}(${cApPct}%) PΔ:${candlePullDelta >= 0 ? '+' : ''}${fmt(candlePullDelta)}`;
-        let pullDeltaCol = '#b0bec5';
-        if (candlePullDelta < -avgV * 0.5 && c.close > c.open) pullDeltaCol = '#00e5ff';
-        else if (candlePullDelta > avgV * 0.5 && c.close < c.open) pullDeltaCol = '#ff4081';
-
-        let flowVerdict = `Taker B:${mktBuyPct}% vs S:${mktSellPct}%`;
-        let candleDecision = `⚪ NEUTRAL / NOISE`;
-        let verdictCol = '#8b93a7';
-        let decisionCol = '#9ba2b0';
-        let isHighConviction = false;
-
-        if (rvol < 0.65) {
-            flowVerdict = `LOW FLOW (${rvol.toFixed(1)}x Avg)`;
-            candleDecision = `⚪ SKIP (LOW VOL NOISE)`;
-        } else {
-            let cBull = 0, cBear = 0;
-            // Effort vs Result Scoring
-            if (mktSellPct >= 56 && ((c.close >= c.open && closePos >= 0.55) || (lowerWick > bodySize * 0.90 && closePos >= 0.55))) cBull += 34; // Sellers absorbed!
-            if (mktBuyPct >= 56 && ((c.close <= c.open && closePos <= 0.45) || (upperWick > bodySize * 0.90 && closePos <= 0.45))) cBear += 34;  // Buyers capped!
-            if (mktBuyPct >= 58 && c.close > c.open && closePos >= 0.62 && dispBuyCount > 0) cBull += 30; // True Buy Displacement
-            if (mktSellPct >= 58 && c.close < c.open && closePos <= 0.38 && dispSellCount > 0) cBear += 30; // True Sell Displacement
-            if (botSummary && closePos >= 0.45) cBull += 28;
-            if (topSummary && closePos <= 0.55) cBear += 28;
-            if (candlePullDelta < -avgV * 0.5 && c.close > c.open) cBull += 18;
-            if (candlePullDelta > avgV * 0.5 && c.close < c.open) cBear += 18;
-
-            // Old High / Low Liquidity Sweep vs True Breakout Classification
-            if (sweptSwingLow && c.close > prevSwingLow && (botSummary || c.delta < 0 || closePos >= 0.52)) {
-                flowVerdict = `🎯OLD LOW SWEPT + 🧊BID ABSORBED ➔ REVERSAL!`; verdictCol = '#00e5ff'; isHighConviction = true; cBull += 30;
-            } else if (sweptSwingHigh && c.close < prevSwingHigh && (topSummary || c.delta > 0 || closePos <= 0.48)) {
-                flowVerdict = `🎯OLD HIGH SWEPT + 🧊ASK CAPPED ➔ REJECT!`; verdictCol = '#ff9100'; isHighConviction = true; cBear += 30;
-            } else if (sweptSwingHigh && c.close > prevSwingHigh && dispBuyCount > 0 && !topSummary && closePos >= 0.65) {
-                flowVerdict = `🚀OLD HIGH BROKEN + ⚡DISPLACEMENT SWEEP!`; verdictCol = '#00e676'; isHighConviction = true; cBull += 24;
-            } else if (sweptSwingLow && c.close < prevSwingLow && dispSellCount > 0 && !botSummary && closePos <= 0.35) {
-                flowVerdict = `🚀OLD LOW BROKEN + ⚡DISPLACEMENT DUMP!`; verdictCol = '#ff5252'; isHighConviction = true; cBear += 24;
-            } else if (candlePullDelta < -avgV * 0.65 && cApPct >= 55 && c.close > c.open) {
-                flowVerdict = `⚠️ASK SPOOF PULLED ➔ BULL EXPANSION!`; verdictCol = '#e040fb'; isHighConviction = true;
-            } else if (candlePullDelta > avgV * 0.65 && cBpPct >= 55 && c.close < c.open) {
-                flowVerdict = `⚠️BID SPOOF PULLED ➔ BEAR DUMP!`; verdictCol = '#ff4081'; isHighConviction = true;
-            } else if (topSummary && c.close <= c.open) {
-                flowVerdict = `🧊PASSIVE ASK CAPPED BUYERS (TRAP)!`; verdictCol = '#ff9100'; isHighConviction = true;
-            } else if (botSummary && c.close >= c.open) {
-                flowVerdict = `🧊PASSIVE BID ABSORBED SELLERS (HOLD)!`; verdictCol = '#00e5ff'; isHighConviction = true;
-            }
-
-            const cNet = cBull - cBear;
-            if (cNet >= 24) {
-                candleDecision = `🟢 BULLS WIN (+${cNet})`;
-                decisionCol = '#00e676';
-            } else if (cNet <= -24) {
-                candleDecision = `🔴 BEARS WIN (${cNet})`;
-                decisionCol = '#ff5252';
-            } else {
-                candleDecision = `⚖️ TWO-WAY ABSORPTION`;
-                decisionCol = '#ffca28';
-            }
-        }
-
         let botYBanner = yL + 16;
         if (proViewMode && candleW >= 70 && rvol >= 0.75) {
-            ctx.font = 'bold 9px monospace';
-            ctx.textAlign = 'center';
-            let topYBanner = Math.max(16, yH - 18);
+            ctx.font = 'bold 9px monospace'; ctx.textAlign = 'center';
             if (topSummary && c.close < c.high - rawStep) {
-                ctx.fillStyle = 'rgba(255, 145, 0, 0.92)';
-                ctx.fillRect(cx - 66, topYBanner, 132, 13);
-                ctx.fillStyle = '#000';
-                ctx.fillText(`▼ ASK CAPPED:${fmt(topSummary.val)}(${topSummary.pct}%)`, cx, topYBanner + 7);
+                const topYBanner = Math.max(16, yH - 18);
+                ctx.fillStyle = 'rgba(255, 145, 0, 0.92)'; ctx.fillRect(cx - 66, topYBanner, 132, 13);
+                ctx.fillStyle = '#000'; ctx.fillText(`▼ ASK CAPPED:${fmt(topSummary.val)}(${topSummary.pct}%)`, cx, topYBanner + 7);
             }
             if (botSummary && c.close > c.low + rawStep) {
-                ctx.fillStyle = 'rgba(0, 229, 255, 0.92)';
-                ctx.fillRect(cx - 66, botYBanner, 132, 13);
-                ctx.fillStyle = '#000';
-                ctx.fillText(`▲ BID HELD:${fmt(botSummary.val)}(${botSummary.pct}%)`, cx, botYBanner + 7);
+                ctx.fillStyle = 'rgba(0, 229, 255, 0.92)'; ctx.fillRect(cx - 66, botYBanner, 132, 13);
+                ctx.fillStyle = '#000'; ctx.fillText(`▲ BID HELD:${fmt(botSummary.val)}(${botSummary.pct}%)`, cx, botYBanner + 7);
                 botYBanner += 18;
             }
         }
 
         if (candleW >= 65) {
-            const pillW = Math.min(candleW * 0.96, 202);
-            const pillH = 64;
-            const maxAllowedY = H - TIME_H - pillH - 3;
-            const pillY = Math.min(Math.max(botYBanner + 5, yL + 18), maxAllowedY);
-            const pillX = cx - pillW * 0.5;
-
-            ctx.fillStyle = isHighConviction ? 'rgba(16, 20, 34, 0.94)' : 'rgba(12, 16, 24, 0.88)';
-            ctx.fillRect(pillX, pillY, pillW, pillH);
-            ctx.strokeStyle = isHighConviction ? decisionCol : 'rgba(60, 72, 98, 0.65)';
-            ctx.strokeRect(pillX, pillY, pillW, pillH);
-
-            ctx.textAlign = 'center';
-            ctx.textBaseline = 'middle';
-            ctx.font = 'bold 9px monospace';
+            const pillW = Math.min(candleW * 0.96, 202), pillH = 44;
+            const pillY = Math.min(Math.max(botYBanner + 5, yL + 18), H - TIME_H - pillH - 3), pillX = cx - pillW * 0.5;
+            ctx.fillStyle = 'rgba(12, 16, 24, 0.90)'; ctx.fillRect(pillX, pillY, pillW, pillH);
+            ctx.strokeStyle = 'rgba(60, 72, 98, 0.65)'; ctx.strokeRect(pillX, pillY, pillW, pillH);
+            ctx.textAlign = 'center'; ctx.textBaseline = 'middle'; ctx.font = 'bold 9px monospace';
             ctx.fillStyle = c.delta >= 0 ? '#00e676' : '#ff5252';
-            ctx.fillText(`Δ${c.delta >= 0 ? '+' : ''}${fmt(c.delta)} | V:${fmt(c.volume)} (${rvol.toFixed(1)}x)`, cx, pillY + 8);
-
-            ctx.font = '8.5px monospace';
-            ctx.fillStyle = '#b0b8c8';
-            ctx.fillText(`CVD:${cvd >= 0 ? '+' : ''}${fmt(cvd)} | Taker B:${fmt(c.buy_volume)} S:${fmt(c.sell_volume)}`, cx, pillY + 19);
-
-            ctx.font = 'bold 8.5px monospace';
-            ctx.fillStyle = pullDeltaCol;
-            ctx.fillText(pullDeltaLine, cx, pillY + 31);
-
-            ctx.font = '8.5px monospace';
-            ctx.fillStyle = verdictCol;
-            ctx.fillText(flowVerdict, cx, pillY + 43);
-
-            ctx.fillStyle = decisionCol;
-            ctx.font = 'bold 9px monospace';
-            ctx.fillText(candleDecision, cx, pillY + 55);
+            ctx.fillText(`Δ${c.delta >= 0 ? '+' : ''}${fmt(c.delta)} | V:${fmt(c.volume)} (${rvol.toFixed(1)}x)`, cx, pillY + 9);
+            ctx.font = '8.5px monospace'; ctx.fillStyle = '#b0b8c8';
+            ctx.fillText(`CVD:${cvd >= 0 ? '+' : ''}${fmt(cvd)} | B:${mktBuyPct}% S:${mktSellPct}%`, cx, pillY + 22);
+            ctx.font = 'bold 8.5px monospace'; ctx.fillStyle = candlePullDelta < 0 ? '#00e5ff' : (candlePullDelta > 0 ? '#ff4081' : '#90a4ae');
+            ctx.fillText(`10sBP:${fmt(cBidPullSum)}(${cBpPct}%) AP:${fmt(cAskPullSum)}(${cApPct}%)`, cx, pillY + 35);
         }
 
         if (candleW >= 40) {
-            const tStr = new Date(c.start).toTimeString().slice(0, 5);
-            ctx.fillStyle = '#cfd8dc';
-            ctx.font = 'bold 10px monospace';
-            ctx.textAlign = 'center';
-            ctx.textBaseline = 'middle';
-            ctx.fillText(tStr, cx, timeBarTop + 12);
+            ctx.fillStyle = '#cfd8dc'; ctx.font = 'bold 10px monospace'; ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+            ctx.fillText(new Date(c.start).toTimeString().slice(0, 5), cx, timeBarTop + 12);
         }
     });
 
     drawUserDrawings(rightStart, chartW, chartH, pToY, dec);
 
     const hudW = Math.min(chartW - 12, 520);
-    ctx.fillStyle = 'rgba(17, 21, 31, 0.92)';
-    ctx.fillRect(6, 6, hudW, hoveredCellInfo ? 66 : 22);
-    ctx.strokeStyle = '#2962ff';
-    ctx.strokeRect(6, 6, hudW, hoveredCellInfo ? 66 : 22);
-    ctx.fillStyle = '#00e5ff';
-    ctx.font = 'bold 10px monospace';
-    ctx.textAlign = 'left';
+    ctx.fillStyle = 'rgba(17, 21, 31, 0.92)'; ctx.fillRect(6, 6, hudW, hoveredCellInfo ? 66 : 22);
+    ctx.strokeStyle = '#2962ff'; ctx.strokeRect(6, 6, hudW, hoveredCellInfo ? 66 : 22);
+    ctx.fillStyle = '#00e5ff'; ctx.font = 'bold 10px monospace'; ctx.textAlign = 'left';
     ctx.fillText(`Scale:${mult}x (${effStep.toFixed(dec)}) | HeavyL:>${fmt(heavyLvlBenchmark)} | RestBook:${fmt(liveRestBench)}`, 12, 17);
-
     if (hoveredCellInfo) {
         const h = hoveredCellInfo;
-        ctx.fillStyle = '#ffeb3b';
-        ctx.fillText(`Px:${h.price.toFixed(dec)} | Taker Sell(BidHit):${fmt(h.sellV)} (${h.bAbsPct}%) | Taker Buy(AskLift):${fmt(h.buyV)} (${h.aAbsPct}%)`, 12, 33);
-        ctx.fillStyle = '#ff80ab';
-        ctx.fillText(`10sBPull:${fmt(h.bPull)}(${h.bPullPct}%) | 10sAPull:${fmt(h.aPull)}(${h.aPullPct}%) | PΔ:${h.lvlPullDelta >= 0 ? '+' : ''}${fmt(h.lvlPullDelta)}`, 12, 47);
-        ctx.fillStyle = '#00e5ff';
-        ctx.fillText(`Trades:${h.trades} | AvgLot:${fmt(h.lvlLotSize)} (${h.lotRatio.toFixed(1)}x) | ${h.rowRole}`, 12, 61);
+        ctx.fillStyle = '#ffeb3b'; ctx.fillText(`Px:${h.price.toFixed(dec)} | Sell(Bid):${fmt(h.sellV)}(${h.bAbsPct}%) | Buy(Ask):${fmt(h.buyV)}(${h.aAbsPct}%)`, 12, 33);
+        ctx.fillStyle = '#ff80ab'; ctx.fillText(`10sBP:${fmt(h.bPull)}(${h.bPullPct}%) | 10sAP:${fmt(h.aPull)}(${h.aPullPct}%) | PΔ:${h.lvlPullDelta>=0?'+':''}${fmt(h.lvlPullDelta)}`, 12, 47);
+        ctx.fillStyle = '#00e5ff'; ctx.fillText(`Trades:${h.trades} | AvgLot:${fmt(h.lvlLotSize)}(${h.lotRatio.toFixed(1)}x) | ${h.rowRole}`, 12, 61);
     }
 
     const yAxisX = chartW;
-    ctx.fillStyle = '#11151f';
-    ctx.fillRect(yAxisX, 0, yAxisW, H);
-    ctx.fillStyle = '#8b93a7';
-    ctx.font = '10px monospace';
-    ctx.textAlign = 'left';
-    for (let i = 0; i <= gCount; i++) {
-        const gy = (chartH / gCount) * i;
-        ctx.fillText(yToP(gy).toFixed(dec), yAxisX + 4, gy);
-    }
-
+    ctx.fillStyle = '#11151f'; ctx.fillRect(yAxisX, 0, yAxisW, H);
+    ctx.fillStyle = '#8b93a7'; ctx.font = '10px monospace'; ctx.textAlign = 'left';
+    for (let i = 0; i <= gCount; i++) { const gy = (chartH / gCount) * i; ctx.fillText(yToP(gy).toFixed(dec), yAxisX + 4, gy); }
     const curPy = pToY(lastC.close);
     if (curPy >= 0 && curPy <= chartH) {
-        const pCol = lastC.close >= lastC.open ? '#00c853' : '#ff1744';
-        ctx.fillStyle = pCol;
-        ctx.fillRect(yAxisX, curPy - 10, yAxisW, 20);
-        ctx.fillStyle = '#fff';
-        ctx.font = 'bold 10px monospace';
-        ctx.fillText(lastC.close.toFixed(dec), yAxisX + 4, curPy);
+        ctx.fillStyle = lastC.close >= lastC.open ? '#00c853' : '#ff1744'; ctx.fillRect(yAxisX, curPy - 10, yAxisW, 20);
+        ctx.fillStyle = '#fff'; ctx.font = 'bold 10px monospace'; ctx.fillText(lastC.close.toFixed(dec), yAxisX + 4, curPy);
     }
 
     // =========================================================================
-    // DUAL-CATEGORY DOM ENGINE + TIMEFRAME CANDLE-CLOSE WALL INVALIDATION
+    // V6 BATTLE DOM + PRE-CLOSE ABSORPTION + SPOT/PERP & LIQ DECISION ENGINE
     // =========================================================================
     try {
         const domStep = Math.max(calcStep || rawStep || 1.0, 1e-6);
@@ -4182,201 +2802,89 @@ function drawAll() {
         const liveCenterP = Math.floor(lastC.close / domStep + 1e-9) * domStep;
         const prevClosedC = candles.length >= 2 ? candles[candles.length - 2] : lastC;
 
-        const bidMap = new Map();
-        const askMap = new Map();
-        bidsArr.forEach(b => {
-            if (!b || !Number.isFinite(b.price)) return;
-            const bp = Math.floor(b.price / domStep + 1e-9) * domStep;
-            const k = bp.toFixed(6);
-            bidMap.set(k, (bidMap.get(k) || 0) + (Number(b.quantity) || 0));
-        });
-        asksArr.forEach(a => {
-            if (!a || !Number.isFinite(a.price)) return;
-            const ap = Math.floor(a.price / domStep + 1e-9) * domStep;
-            const k = ap.toFixed(6);
-            askMap.set(k, (askMap.get(k) || 0) + (Number(a.quantity) || 0));
-        });
-
-        const rawDomCluster = new Map();
+        const bidMap = new Map(), askMap = new Map(), rawDomCluster = new Map(), domMagnetMap = new Map();
+        bidsArr.forEach(b => { if (b && Number.isFinite(b.price)) { const k = (Math.floor(b.price / domStep + 1e-9) * domStep).toFixed(6); bidMap.set(k, (bidMap.get(k) || 0) + (Number(b.quantity) || 0)); } });
+        asksArr.forEach(a => { if (a && Number.isFinite(a.price)) { const k = (Math.floor(a.price / domStep + 1e-9) * domStep).toFixed(6); askMap.set(k, (askMap.get(k) || 0) + (Number(a.quantity) || 0)); } });
         rawDomArr.forEach(d => {
             if (!d || !Number.isFinite(d.price)) return;
-            const b = Math.floor(d.price / domStep + 1e-9) * domStep;
-            const k = b.toFixed(6);
-            let cur = rawDomCluster.get(k) || {
-                msBidAdd: 0, msAskAdd: 0,
-                flashBp: 0, flashAp: 0,
-                agedBp: 0, agedAp: 0,
-                agedBidExec: 0, agedAskExec: 0,
-                iceBid: 0, iceAsk: 0
-            };
-            cur.msBidAdd += (Number(d.ms_bid_add) || 0);
-            cur.msAskAdd += (Number(d.ms_ask_add) || 0);
-            cur.flashBp += (Number(d.flash_bid_pull) || 0);
-            cur.flashAp += (Number(d.flash_ask_pull) || 0);
-            cur.agedBp += (Number(d.aged_bid_pull) || 0);
-            cur.agedAp += (Number(d.aged_ask_pull) || 0);
-            cur.agedBidExec += (Number(d.aged_bid_exec) || 0);
-            cur.agedAskExec += (Number(d.aged_ask_exec) || 0);
-            cur.iceBid += (Number(d.iceberg_bid) || 0);
-            cur.iceAsk += (Number(d.iceberg_ask) || 0);
+            const k = (Math.floor(d.price / domStep + 1e-9) * domStep).toFixed(6);
+            let cur = rawDomCluster.get(k) || { msBidAdd: 0, msAskAdd: 0, flashBp: 0, flashAp: 0, agedBp: 0, agedAp: 0, agedBidExec: 0, agedAskExec: 0, iceBid: 0, iceAsk: 0 };
+            cur.msBidAdd += (Number(d.ms_bid_add) || 0); cur.msAskAdd += (Number(d.ms_ask_add) || 0);
+            cur.flashBp += (Number(d.flash_bid_pull) || 0); cur.flashAp += (Number(d.flash_ask_pull) || 0);
+            cur.agedBp += (Number(d.aged_bid_pull) || 0); cur.agedAp += (Number(d.aged_ask_pull) || 0);
+            cur.agedBidExec += (Number(d.aged_bid_exec) || 0); cur.agedAskExec += (Number(d.aged_ask_exec) || 0);
+            cur.iceBid += (Number(d.iceberg_bid) || 0); cur.iceAsk += (Number(d.iceberg_ask) || 0);
             rawDomCluster.set(k, cur);
         });
+        nakedPocs.forEach(np => domMagnetMap.set((Math.floor(np.price / domStep + 1e-9) * domStep).toFixed(6), { type: 'nPOC', lbl: '🟡nPOC' }));
+        unfinishedLevels.forEach(ub => domMagnetMap.set((Math.floor(ub.price / domStep + 1e-9) * domStep).toFixed(6), { type: ub.type, lbl: ub.type === 'UB-HIGH' ? '🎯UB-HI' : '🎯UB-LO' }));
 
-        const domMagnetMap = new Map();
-        nakedPocs.forEach(np => {
-            const b = Math.floor(np.price / domStep + 1e-9) * domStep;
-            domMagnetMap.set(b.toFixed(6), { type: 'nPOC', lbl: '🟡nPOC' });
-        });
-        unfinishedLevels.forEach(ub => {
-            const b = Math.floor(ub.price / domStep + 1e-9) * domStep;
-            domMagnetMap.set(b.toFixed(6), { type: ub.type, lbl: ub.type === 'UB-HIGH' ? '🎯UB-HI' : '🎯UB-LO' });
-        });
-
-        const structSet = candles.slice(-6);
-        const stickyMap = new Map();
-        let minActivePrice = lastC.low;
-        let maxActivePrice = lastC.high;
-        let rBidAbs = 0, rAskAbs = 0;
-        let dispBullLevels = 0, dispBearLevels = 0;
-
-        const minInstCellFloor = (avgFlowVol / 10.0) * 0.95;
-        const effCellBench = Math.max(tfAvgCellVol, minInstCellFloor);
-
-        // =========================================================================
-        // 4-PILLAR UNIFIED ORDERFLOW ENGINE (POC/VA + OI/CVD + DOM/10sP + WALLS)
-        // Strict Color Discipline: Green=Bull Confirm, Red=Bear Confirm, Amber=Trap/Wait
-        // =========================================================================
         if (window._smtSyncVer !== dataVersion && peerCandles.length >= 10) {
             window._smtSyncVer = dataVersion;
             updateSmtRadar((symbol === 'BTCUSDT') ? 'ETHUSDT' : 'BTCUSDT');
         }
 
-        const isBidWallIntact = (wallPx, formedIdx) => {
-            for (let m = formedIdx + 1; m < candles.length - 1; m++) {
-                if (candles[m].close < wallPx - domStep * 0.25) return false;
-            }
-            return lastC.close >= wallPx - domStep * 0.40;
-        };
-        const isAskWallIntact = (wallPx, formedIdx) => {
-            for (let m = formedIdx + 1; m < candles.length - 1; m++) {
-                if (candles[m].close > wallPx + domStep * 0.25) return false;
-            }
-            return lastC.close <= wallPx + domStep * 0.40;
-        };
+        const structSet = candles.slice(-6), stickyMap = new Map();
+        let minActivePrice = lastC.low, maxActivePrice = lastC.high, dispBullLevels = 0, dispBearLevels = 0;
+        const effCellBench = Math.max(tfAvgCellVol, (avgFlowVol / 10.0) * 0.95);
+        const strictWallBench = Math.max(effCellBench * 1.65, heavyLvlBenchmark * 1.05);
 
-        const activeBidWalls = [], activeAskWalls = [];
-        const reclaimedBidWalls = [], reclaimedAskWalls = [];
-        const brokenBidWalls = [], brokenAskWalls = [];
-        const domWallStatusMap = new Map();
-        const strictWallBench = Math.max(effCellBench * 1.95, heavyLvlBenchmark * 1.25);
+        const isBidWallIntact = (wallPx, formedIdx) => { for (let m = formedIdx + 1; m < candles.length - 1; m++) { if (candles[m].close < wallPx - domStep * 0.25) return false; } return lastC.close >= wallPx - domStep * 0.40; };
+        const isAskWallIntact = (wallPx, formedIdx) => { for (let m = formedIdx + 1; m < candles.length - 1; m++) { if (candles[m].close > wallPx + domStep * 0.25) return false; } return lastC.close <= wallPx + domStep * 0.40; };
+
+        const activeBidWalls = [], activeAskWalls = [], reclaimedBidWalls = [], reclaimedAskWalls = [], brokenBidWalls = [], brokenAskWalls = [], domWallStatusMap = new Map();
 
         structSet.forEach((rc, sIdx) => {
             const globalCandleIdx = candles.length - structSet.length + sIdx;
             const isRecent3 = sIdx >= Math.max(0, structSet.length - 3);
-            if (isRecent3) {
-                if (rc.low < minActivePrice) minActivePrice = rc.low;
-                if (rc.high > maxActivePrice) maxActivePrice = rc.high;
-            }
-            const rcRange = Math.max(rc.high - rc.low, rawStep * 0.5);
-            const rcClosePos = (rc.close - rc.low) / rcRange;
-            const strictBidZone = rc.low + rcRange * 0.34;
-            const strictAskZone = rc.high - rcRange * 0.34;
+            if (isRecent3) { if (rc.low < minActivePrice) minActivePrice = rc.low; if (rc.high > maxActivePrice) maxActivePrice = rc.high; }
+            const rcRange = Math.max(rc.high - rc.low, rawStep * 0.5), rcClosePos = (rc.close - rc.low) / rcRange;
             const gList = groupFootprint(rc.footprint, rc.low, rc.high, domStep, rc.close, liveRestBench);
 
             for (let i = 0; i < gList.length; i++) {
-                const gl = gList[i];
-                const k = gl.price.toFixed(6);
+                const gl = gList[i], k = gl.price.toFixed(6);
                 if (isRecent3) {
-                    const recDomWt = (sIdx === structSet.length - 1) ? 1.0 : ((sIdx === structSet.length - 2) ? 0.85 : 0.55);
-                    let cur = stickyMap.get(k) || { buy: 0, sell: 0, bp: 0, ap: 0, lastFormedIdx: globalCandleIdx };
-                    cur.buy += gl.buy * recDomWt;
-                    cur.sell += gl.sell * recDomWt;
-                    cur.bp += gl.bid_pulled * recDomWt;
-                    cur.ap += gl.ask_pulled * recDomWt;
-                    cur.lastFormedIdx = globalCandleIdx;
+                    const wt = (sIdx === structSet.length - 1) ? 1.0 : ((sIdx === structSet.length - 2) ? 0.85 : 0.55);
+                    let cur = stickyMap.get(k) || { buy: 0, sell: 0, bp: 0, ap: 0 };
+                    cur.buy += gl.buy * wt; cur.sell += gl.sell * wt; cur.bp += gl.bid_pulled * wt; cur.ap += gl.ask_pulled * wt;
                     stickyMap.set(k, cur);
                 }
-
                 let clusSell = gl.sell || 0, clusBuy = gl.buy || 0;
-                if (i > 0 && Math.abs(gList[i - 1].price - gl.price) <= domStep * 1.5) {
-                    clusSell += (gList[i - 1].sell || 0);
-                    clusBuy += (gList[i - 1].buy || 0);
-                }
-                if (i + 1 < gList.length && Math.abs(gList[i + 1].price - gl.price) <= domStep * 1.5) {
-                    clusSell += (gList[i + 1].sell || 0);
-                    clusBuy += (gList[i + 1].buy || 0);
-                }
-                const clusTot = clusSell + clusBuy;
-                const clusBPct = clusTot > 0 ? (clusSell / clusTot) * 100 : 0;
-                const clusAPct = clusTot > 0 ? (clusBuy / clusTot) * 100 : 0;
-                const isHeavyChurn = clusTot >= strictWallBench * 1.70 && clusBPct >= 43 && clusAPct >= 43;
-                const bRestHere = bidMap.get(k) || 0;
-                const aRestHere = askMap.get(k) || 0;
-                const rawD = rawDomCluster.get(k);
+                if (i > 0 && Math.abs(gList[i - 1].price - gl.price) <= domStep * 1.5) { clusSell += (gList[i - 1].sell || 0); clusBuy += (gList[i - 1].buy || 0); }
+                if (i + 1 < gList.length && Math.abs(gList[i + 1].price - gl.price) <= domStep * 1.5) { clusSell += (gList[i + 1].sell || 0); clusBuy += (gList[i + 1].buy || 0); }
+                const clusTot = clusSell + clusBuy, clusBPct = clusTot > 0 ? (clusSell / clusTot) * 100 : 0, clusAPct = clusTot > 0 ? (clusBuy / clusTot) * 100 : 0;
+                const isHeavyChurn = clusTot >= strictWallBench * 1.65 && clusBPct >= 43 && clusAPct >= 43;
+                const bRestHere = bidMap.get(k) || 0, aRestHere = askMap.get(k) || 0, rawD = rawDomCluster.get(k);
 
-                const bidRotated = rc.close > gl.price + domStep * 0.35 && (rc.close >= rc.open || rcClosePos >= 0.48);
-                const askRotated = rc.close < gl.price - domStep * 0.35 && (rc.close <= rc.open || rcClosePos <= 0.52);
-
-                const hitBid = gl.price <= strictBidZone && bidRotated && (
-                    (clusSell >= strictWallBench && clusBPct >= 64 && gl.sell >= effCellBench * 1.05)
-                    || isHeavyChurn
-                    || (gl.sell >= effCellBench * 1.40 && bRestHere >= Math.max(liveRestBench * 1.65, effCellBench * 1.30))
-                    || (rawD && rawD.iceBid >= effCellBench * 1.10)
+                const hitBid = gl.price <= (rc.low + rcRange * 0.40) && rc.close > gl.price + domStep * 0.30 && (rc.close >= rc.open || rcClosePos >= 0.48) && (
+                    (clusSell >= strictWallBench && clusBPct >= 60 && gl.sell >= effCellBench * 0.95) || isHeavyChurn
+                    || (gl.sell >= effCellBench * 1.30 && bRestHere >= Math.max(liveRestBench * 1.50, effCellBench * 1.20))
+                    || (rawD && rawD.iceBid >= effCellBench * 0.90)
                 );
-
-                const hitAsk = gl.price >= strictAskZone && askRotated && (
-                    (clusBuy >= strictWallBench && clusAPct >= 64 && gl.buy >= effCellBench * 1.05)
-                    || isHeavyChurn
-                    || (gl.buy >= effCellBench * 1.40 && aRestHere >= Math.max(liveRestBench * 1.65, effCellBench * 1.30))
-                    || (rawD && rawD.iceAsk >= effCellBench * 1.10)
+                const hitAsk = gl.price >= (rc.high - rcRange * 0.40) && rc.close < gl.price - domStep * 0.30 && (rc.close <= rc.open || rcClosePos <= 0.52) && (
+                    (clusBuy >= strictWallBench && clusAPct >= 60 && gl.buy >= effCellBench * 0.95) || isHeavyChurn
+                    || (gl.buy >= effCellBench * 1.30 && aRestHere >= Math.max(liveRestBench * 1.50, effCellBench * 1.20))
+                    || (rawD && rawD.iceAsk >= effCellBench * 0.90)
                 );
-
                 const age = structSet.length - 1 - sIdx;
-
                 if (hitBid) {
                     const intact = isBidWallIntact(gl.price, globalCandleIdx);
                     const wObj = { price: gl.price, vol: Math.round(clusSell), pct: Math.round(clusBPct), x: Number((clusSell / Math.max(effCellBench, 0.001)).toFixed(1)), age };
                     let brokeBefore = false;
-                    for (let m = globalCandleIdx + 1; m < candles.length - 1; m++) {
-                        if (candles[m].close < gl.price - domStep * 0.25) brokeBefore = true;
-                    }
-                    if (intact && !brokeBefore) {
-                        rBidAbs++;
-                        activeBidWalls.push(wObj);
-                        domWallStatusMap.set(k, { state: 'BID_INTACT', ...wObj });
-                    } else if (brokeBefore && lastC.close > gl.price + domStep * 0.30) {
-                        rBidAbs++;
-                        reclaimedBidWalls.push(wObj);
-                        activeBidWalls.push(wObj);
-                        domWallStatusMap.set(k, { state: 'BID_RECLAIMED', ...wObj });
-                    } else {
-                        brokenBidWalls.push(wObj);
-                        if (!domWallStatusMap.has(k)) domWallStatusMap.set(k, { state: 'BID_BROKEN', ...wObj });
-                    }
+                    for (let m = globalCandleIdx + 1; m < candles.length - 1; m++) { if (candles[m].close < gl.price - domStep * 0.25) brokeBefore = true; }
+                    if (intact && !brokeBefore) { activeBidWalls.push(wObj); domWallStatusMap.set(k, { state: 'BID_INTACT', ...wObj }); }
+                    else if (brokeBefore && lastC.close > gl.price + domStep * 0.30) { reclaimedBidWalls.push(wObj); activeBidWalls.push(wObj); domWallStatusMap.set(k, { state: 'BID_RECLAIMED', ...wObj }); }
+                    else { brokenBidWalls.push(wObj); if (!domWallStatusMap.has(k)) domWallStatusMap.set(k, { state: 'BID_BROKEN', ...wObj }); }
                 }
-
                 if (hitAsk) {
                     const intact = isAskWallIntact(gl.price, globalCandleIdx);
                     const wObj = { price: gl.price, vol: Math.round(clusBuy), pct: Math.round(clusAPct), x: Number((clusBuy / Math.max(effCellBench, 0.001)).toFixed(1)), age };
                     let brokeBefore = false;
-                    for (let m = globalCandleIdx + 1; m < candles.length - 1; m++) {
-                        if (candles[m].close > gl.price + domStep * 0.25) brokeBefore = true;
-                    }
-                    if (intact && !brokeBefore) {
-                        rAskAbs++;
-                        activeAskWalls.push(wObj);
-                        domWallStatusMap.set(k, { state: 'ASK_INTACT', ...wObj });
-                    } else if (brokeBefore && lastC.close < gl.price - domStep * 0.30) {
-                        rAskAbs++;
-                        reclaimedAskWalls.push(wObj);
-                        activeAskWalls.push(wObj);
-                        domWallStatusMap.set(k, { state: 'ASK_RECLAIMED', ...wObj });
-                    } else {
-                        brokenAskWalls.push(wObj);
-                        if (!domWallStatusMap.has(k)) domWallStatusMap.set(k, { state: 'ASK_BROKEN', ...wObj });
-                    }
+                    for (let m = globalCandleIdx + 1; m < candles.length - 1; m++) { if (candles[m].close > gl.price + domStep * 0.25) brokeBefore = true; }
+                    if (intact && !brokeBefore) { activeAskWalls.push(wObj); domWallStatusMap.set(k, { state: 'ASK_INTACT', ...wObj }); }
+                    else if (brokeBefore && lastC.close < gl.price - domStep * 0.30) { reclaimedAskWalls.push(wObj); activeAskWalls.push(wObj); domWallStatusMap.set(k, { state: 'ASK_RECLAIMED', ...wObj }); }
+                    else { brokenAskWalls.push(wObj); if (!domWallStatusMap.has(k)) domWallStatusMap.set(k, { state: 'ASK_BROKEN', ...wObj }); }
                 }
-
                 if (sIdx >= Math.max(0, structSet.length - 2)) {
                     const stHere = domWallStatusMap.get(k)?.state || '';
                     if (stHere !== 'ASK_INTACT' && gl.buy > gl.sell * 2.5 && gl.buy >= effCellBench * 1.45 && rc.close > gl.price + domStep * 0.3 && lastC.close >= gl.price) dispBullLevels++;
@@ -4385,71 +2893,41 @@ function drawAll() {
             }
         });
 
-        const rawMinB = Math.floor((minActivePrice - domStep * 5) / domStep) * domStep;
-        const rawMaxB = Math.ceil((maxActivePrice + domStep * 5) / domStep) * domStep;
-        const maxSpanSteps = domStep * 80;
-        const minVisibleBucket = Math.max(rawMinB, liveCenterP - maxSpanSteps);
-        const maxVisibleBucket = Math.min(rawMaxB, liveCenterP + maxSpanSteps);
-
+        const minVisibleBucket = Math.max(Math.floor((minActivePrice - domStep * 5) / domStep) * domStep, liveCenterP - domStep * 80);
+        const maxVisibleBucket = Math.min(Math.ceil((maxActivePrice + domStep * 5) / domStep) * domStep, liveCenterP + domStep * 80);
         const activeDomRows = [];
+
         for (let p = maxVisibleBucket; p >= minVisibleBucket; p -= domStep) {
-            const k = p.toFixed(6);
-            const bRest = bidMap.get(k) || 0;
-            const aRest = askMap.get(k) || 0;
-            const st = stickyMap.get(k) || { buy: 0, sell: 0, bp: 0, ap: 0, lastFormedIdx: candles.length - 1 };
-            const rawD = rawDomCluster.get(k) || {
-                msBidAdd: 0, msAskAdd: 0, flashBp: 0, flashAp: 0,
-                agedBp: 0, agedAp: 0, agedBidExec: 0, agedAskExec: 0, iceBid: 0, iceAsk: 0
-            };
-            const mag = domMagnetMap.get(k) || null;
-            const wStat = domWallStatusMap.get(k) || null;
+            const k = p.toFixed(6), bRest = bidMap.get(k) || 0, aRest = askMap.get(k) || 0;
+            const st = stickyMap.get(k) || { buy: 0, sell: 0, bp: 0, ap: 0 };
+            const rawD = rawDomCluster.get(k) || { msBidAdd: 0, msAskAdd: 0, flashBp: 0, flashAp: 0, agedBp: 0, agedAp: 0, agedBidExec: 0, agedAskExec: 0, iceBid: 0, iceAsk: 0 };
+            const mag = domMagnetMap.get(k) || null, wStat = domWallStatusMap.get(k) || null;
             const distTicks = Math.round(Math.abs(p - liveCenterP) / domStep);
 
-            const aged10sBp = Math.max(st.bp || 0, rawD.agedBp || 0);
-            const aged10sAp = Math.max(st.ap || 0, rawD.agedAp || 0);
-            const aged10sBidAbs = rawD.agedBidExec || 0;
-            const aged10sAskAbs = rawD.agedAskExec || 0;
-            const msFlashBp = rawD.flashBp || 0;
-            const msFlashAp = rawD.flashAp || 0;
-            const totRawBp = aged10sBp + msFlashBp;
-            const totRawAp = aged10sAp + msFlashAp;
+            const aged10sBp = Math.max(st.bp || 0, rawD.agedBp || 0), aged10sAp = Math.max(st.ap || 0, rawD.agedAp || 0);
+            const aged10sBidAbs = rawD.agedBidExec || 0, aged10sAskAbs = rawD.agedAskExec || 0;
+            const msFlashBp = rawD.flashBp || 0, msFlashAp = rawD.flashAp || 0;
+            const totRawBp = aged10sBp + msFlashBp, totRawAp = aged10sAp + msFlashAp;
 
-            const bidHeldAlive = (wStat && wStat.state === 'BID_INTACT') || (
-                lastC.close > p + domStep * 0.65 && prevClosedC.close >= p - domStep * 0.25
-                && rawD.iceBid >= effCellBench * 1.10 && st.sell > st.buy * 1.75
-            );
-            const askCapAlive = !bidHeldAlive && ((wStat && wStat.state === 'ASK_INTACT') || (
-                lastC.close < p - domStep * 0.65 && prevClosedC.close <= p + domStep * 0.25
-                && rawD.iceAsk >= effCellBench * 1.10 && st.buy > st.sell * 1.75
-            ));
-            const absBidAlive = false, absAskAlive = false;
+            const bidHeldAlive = (wStat && wStat.state === 'BID_INTACT') || (lastC.close > p + domStep * 0.65 && prevClosedC.close >= p - domStep * 0.25 && rawD.iceBid >= effCellBench * 0.90 && st.sell > st.buy * 1.65);
+            const askCapAlive = !bidHeldAlive && ((wStat && wStat.state === 'ASK_INTACT') || (lastC.close < p - domStep * 0.65 && prevClosedC.close <= p + domStep * 0.25 && rawD.iceAsk >= effCellBench * 0.90 && st.buy > st.sell * 1.65));
+            // REAL-TIME PRE-CLOSE ACTIVE ABSORPTION (Before candle closes!)
+            const absBidAlive = !bidHeldAlive && (rawD.iceBid > 0 || (st.sell >= effCellBench * 1.25 && st.sell > st.buy * 1.60 && bRest >= liveRestBench * 1.15 && Math.abs(p - lastC.close) <= domStep * 3));
+            const absAskAlive = !askCapAlive && (rawD.iceAsk > 0 || (st.buy >= effCellBench * 1.25 && st.buy > st.sell * 1.60 && aRest >= liveRestBench * 1.15 && Math.abs(p - lastC.close) <= domStep * 3));
             const brkBidAlive = !bidHeldAlive && (wStat && wStat.state === 'BID_BROKEN');
             const brkAskAlive = !askCapAlive && (wStat && wStat.state === 'ASK_BROKEN');
             const reclaimBidAlive = (wStat && wStat.state === 'BID_RECLAIMED');
             const reclaimAskAlive = (wStat && wStat.state === 'ASK_RECLAIMED');
 
-            if (st.buy > 0 || st.sell > 0 || totRawBp > 0 || totRawAp > 0 || mag !== null || wStat !== null || distTicks <= 6 || ((bRest > 0 || aRest > 0) && distTicks <= 16)) {
-                activeDomRows.push({
-                    p, k, bRest, aRest, st, rawD,
-                    aged10sBp, aged10sAp, aged10sBidAbs, aged10sAskAbs,
-                    msFlashBp, msFlashAp, totRawBp, totRawAp,
-                    mag, bidHeldAlive, askCapAlive, absBidAlive, absAskAlive, brkBidAlive, brkAskAlive, reclaimBidAlive, reclaimAskAlive
-                });
+            if (st.buy > 0 || st.sell > 0 || totRawBp > 0 || totRawAp > 0 || mag !== null || wStat !== null || absBidAlive || absAskAlive || distTicks <= 6 || ((bRest > 0 || aRest > 0) && distTicks <= 16)) {
+                activeDomRows.push({ p, k, bRest, aRest, st, rawD, aged10sBp, aged10sAp, aged10sBidAbs, aged10sAskAbs, msFlashBp, msFlashAp, totRawBp, totRawAp, mag, bidHeldAlive, askCapAlive, absBidAlive, absAskAlive, brkBidAlive, brkAskAlive, reclaimBidAlive, reclaimAskAlive });
             }
         }
 
-        let maxRowVal = 1, totExecBuy = 0, totExecSell = 0;
-        let totAged10sBp = 0, totAged10sAp = 0, totAged10sBidAbs = 0, totAged10sAskAbs = 0;
-        let totFlashBp = 0, totFlashAp = 0, totMsBidAdd = 0, totMsAskAdd = 0;
-        let nearBidRest = 0, nearAskRest = 0;
-
+        let maxRowVal = 1, totExecBuy = 0, totExecSell = 0, totAged10sBp = 0, totAged10sAp = 0, totFlashBp = 0, totFlashAp = 0, totMsBidAdd = 0, totMsAskAdd = 0, nearBidRest = 0, nearAskRest = 0;
         activeDomRows.forEach(r => {
-            totExecBuy += r.st.buy; totExecSell += r.st.sell;
-            totAged10sBp += r.aged10sBp; totAged10sAp += r.aged10sAp;
-            totFlashBp += r.msFlashBp; totFlashAp += r.msFlashAp;
-            totMsBidAdd += r.rawD.msBidAdd; totMsAskAdd += r.rawD.msAskAdd;
-            if (r.bidHeldAlive || r.reclaimBidAlive) totAged10sBidAbs += r.aged10sBidAbs;
-            if (r.askCapAlive || r.reclaimAskAlive) totAged10sAskAbs += r.aged10sAskAbs;
+            totExecBuy += r.st.buy; totExecSell += r.st.sell; totAged10sBp += r.aged10sBp; totAged10sAp += r.aged10sAp;
+            totFlashBp += r.msFlashBp; totFlashAp += r.msFlashAp; totMsBidAdd += r.rawD.msBidAdd; totMsAskAdd += r.rawD.msAskAdd;
             if (r.p <= liveCenterP && r.p >= liveCenterP - domStep * 8) nearBidRest += r.bRest;
             if (r.p >= liveCenterP && r.p <= liveCenterP + domStep * 8) nearAskRest += r.aRest;
             maxRowVal = Math.max(maxRowVal, r.st.buy, r.st.sell, r.totRawBp, r.totRawAp, r.bRest, r.aRest);
@@ -4457,19 +2935,12 @@ function drawAll() {
 
         const aged10sPullDelta = totAged10sBp - totAged10sAp;
         const srvMs = obData.ms_telemetry || {};
-        const msLiveDomDelta = (srvMs.ms_delta !== undefined)
-            ? Number(srvMs.ms_delta)
-            : ((totMsBidAdd - totFlashBp) - (totMsAskAdd - totFlashAp));
+        const msLiveDomDelta = (srvMs.ms_delta !== undefined) ? Number(srvMs.ms_delta) : ((totMsBidAdd - totFlashBp) - (totMsAskAdd - totFlashAp));
         const msSrvLabel = srvMs.dir_label || '⚪MS:NEU';
 
-        // =========================================================================
-        // PILLAR 1: TREND & VALUE MIGRATION (POC + VAH/VAL + VOLUME)
-        // =========================================================================
-        const curVol = lastC.volume || 0;
-        const isFreshCandle = curVol < avgFlowVol * 0.28;
-        const curPoc = lastC.poc != null ? lastC.poc : (lastC.high + lastC.low) * 0.5;
-        const prevPoc = prevClosedC.poc != null ? prevClosedC.poc : (prevClosedC.high + prevClosedC.low) * 0.5;
-        const activePoc = isFreshCandle ? prevPoc : curPoc;
+        // PILLAR 1: VALUE & POC
+        const curVol = lastC.volume || 0, isFreshCandle = curVol < avgFlowVol * 0.28;
+        const activePoc = isFreshCandle ? (prevClosedC.poc ?? (prevClosedC.high + prevClosedC.low) * 0.5) : (lastC.poc ?? (lastC.high + lastC.low) * 0.5);
         const activeVah = (isFreshCandle ? prevClosedC.vah : lastC.vah) || lastC.high;
         const activeVal = (isFreshCandle ? prevClosedC.val : lastC.val) || lastC.low;
         const effRvol = (isFreshCandle ? (curVol + (prevClosedC.volume || 0)) : curVol) / Math.max(avgFlowVol, 0.001);
@@ -4477,100 +2948,64 @@ function drawAll() {
         const vaWin = candles.slice(-6);
         let pocUp = 0, pocDn = 0, vaUp = 0, vaDn = 0;
         for (let m = 1; m < vaWin.length; m++) {
-            const pCur = vaWin[m].poc, pPrv = vaWin[m - 1].poc;
-            if (pCur != null && pPrv != null) {
-                if (pCur > pPrv + domStep * 0.15) pocUp++;
-                else if (pCur < pPrv - domStep * 0.15) pocDn++;
-            }
-            if (vaWin[m].vah != null && vaWin[m - 1].vah != null && vaWin[m].val != null && vaWin[m - 1].val != null) {
-                if (vaWin[m].vah > vaWin[m - 1].vah && vaWin[m].val >= vaWin[m - 1].val) vaUp++;
-                else if (vaWin[m].val < vaWin[m - 1].val && vaWin[m].vah <= vaWin[m - 1].vah) vaDn++;
-            }
+            if (vaWin[m].poc != null && vaWin[m - 1].poc != null) { if (vaWin[m].poc > vaWin[m - 1].poc + domStep * 0.15) pocUp++; else if (vaWin[m].poc < vaWin[m - 1].poc - domStep * 0.15) pocDn++; }
+            if (vaWin[m].vah != null && vaWin[m - 1].vah != null && vaWin[m].val != null && vaWin[m - 1].val != null) { if (vaWin[m].vah > vaWin[m - 1].vah && vaWin[m].val >= vaWin[m - 1].val) vaUp++; else if (vaWin[m].val < vaWin[m - 1].val && vaWin[m].vah <= vaWin[m - 1].vah) vaDn++; }
         }
-        let p1Score = 0;
-        if (lastC.close > activePoc + domStep * 0.20) p1Score += 10;
-        else if (lastC.close < activePoc - domStep * 0.20) p1Score -= 10;
-        if (lastC.close > activeVah) p1Score += 8;
-        else if (lastC.close < activeVal) p1Score -= 8;
-        p1Score += Math.max(-16, Math.min(16, (pocUp - pocDn) * 5 + (vaUp - vaDn) * 4));
+        let p1Score = (lastC.close > activePoc + domStep * 0.2 ? 10 : (lastC.close < activePoc - domStep * 0.2 ? -10 : 0)) + (lastC.close > activeVah ? 8 : (lastC.close < activeVal ? -8 : 0)) + Math.max(-16, Math.min(16, (pocUp - pocDn) * 5 + (vaUp - vaDn) * 4));
         const p1State = p1Score >= 12 ? 'BULL' : (p1Score <= -12 ? 'BEAR' : 'NEU');
-        const p1Txt = `POC:${pocUp}↑/${pocDn}↓ VA:${vaUp}↑/${vaDn}↓ Px:${lastC.close > activePoc ? '>POC' : '<POC'}`;
+        const p1Txt = `POC:${pocUp}↑/${pocDn}↓ VA:${vaUp}↑/${vaDn}↓`;
 
-        // =========================================================================
-        // PILLAR 2: FUEL CHECK (OI + 5c CVD — REAL MOVE vs FAKE COVERING/UNWIND)
-        // =========================================================================
+        // PILLAR 2: FUEL (OI + 5c CVD + SPOT vs PERP)
         const oiActive = oiState.active && (Date.now() - oiState.updatedAt < 30000);
         const oiDeltaVal = oiActive ? oiState.oiDelta : 0;
-        const oiMode = oiActive ? (oiState.consistency || 'FLAT') : 'STANDBY';
-        const oiBuilding = oiActive && oiDeltaVal > 0 && (oiMode === 'CONSISTENT_UP' || oiMode === 'MILD_UP');
-        const oiUnwinding = oiActive && oiDeltaVal < 0 && (oiMode === 'CONSISTENT_DOWN' || oiMode === 'MILD_DOWN');
+        const oiBuilding = oiActive && oiDeltaVal > 0 && (oiState.consistency === 'CONSISTENT_UP' || oiState.consistency === 'MILD_UP');
+        const oiUnwinding = oiActive && oiDeltaVal < 0 && (oiState.consistency === 'CONSISTENT_DOWN' || oiState.consistency === 'MILD_DOWN');
         const oiTxt = oiActive ? `OI:${oiDeltaVal >= 0 ? '+' : ''}${fmt(oiDeltaVal)}(${oiBuilding ? 'Build' : (oiUnwinding ? 'Unwind' : 'Flat')})` : 'OI:SYNC';
 
         const fuelWin = candles.slice(-5);
         const cvd5c = fuelWin.reduce((s, x) => s + (x.delta || 0), 0);
         const pxMove5c = fuelWin.length >= 2 ? (lastC.close - fuelWin[0].open) : (lastC.close - lastC.open);
 
-        let p2Score = 0;
-        let fuelVerdict = 'NEUTRAL FUEL';
+        let p2Score = 0, fuelVerdict = 'NEUTRAL FUEL';
         if (pxMove5c > domStep * 0.5) {
-            if (cvd5c > 0 && !oiUnwinding) { p2Score = oiBuilding ? 24 : 14; fuelVerdict = oiBuilding ? 'REAL BUY FUEL (+OI/+CVD)' : 'TAKER BUY (+CVD)'; }
-            else if (oiUnwinding) { p2Score = -10; fuelVerdict = '⚠️ SHORT-COVERING (-OI)'; }
-            else { p2Score = 4; fuelVerdict = 'CVD DIVERGENCE'; }
+            if (cvd5c > 0 && !oiUnwinding) { p2Score = oiBuilding ? 24 : 14; fuelVerdict = oiBuilding ? 'REAL BUY (+OI/+CVD)' : 'TAKER BUY'; }
+            else if (oiUnwinding) { p2Score = -10; fuelVerdict = '⚠️ SHORT-COVER (-OI)'; }
+            else { p2Score = 4; fuelVerdict = 'CVD DIV'; }
         } else if (pxMove5c < -domStep * 0.5) {
-            if (cvd5c < 0 && !oiUnwinding) { p2Score = oiBuilding ? -24 : -14; fuelVerdict = oiBuilding ? 'REAL SELL FUEL (+OI/-CVD)' : 'TAKER SELL (-CVD)'; }
+            if (cvd5c < 0 && !oiUnwinding) { p2Score = oiBuilding ? -24 : -14; fuelVerdict = oiBuilding ? 'REAL SELL (+OI/-CVD)' : 'TAKER SELL'; }
             else if (oiUnwinding) { p2Score = 10; fuelVerdict = '⚠️ LONG-UNWIND (-OI)'; }
-            else { p2Score = -4; fuelVerdict = 'CVD DIVERGENCE'; }
+            else { p2Score = -4; fuelVerdict = 'CVD DIV'; }
         }
         const p2State = p2Score >= 12 ? 'BULL' : (p2Score <= -12 ? 'BEAR' : 'NEU');
 
-        // =========================================================================
-        // PILLAR 3: LIVE INTENT (DOM DEPTH + >=10s BID/ASK PULLED + DISPLACEMENT)
-        // =========================================================================
-        let p3Score = 0;
-        let intentNotes = [];
-        if (aged10sPullDelta < -effCellBench * 0.18) { p3Score += 14; intentNotes.push('AskPulled(Vacuum↑)'); }
-        else if (aged10sPullDelta > effCellBench * 0.18) { p3Score -= 14; intentNotes.push('BidPulled(Vacuum↓)'); }
+        // PILLAR 3: LIVE INTENT
+        let p3Score = 0, intentNotes = [];
+        if (aged10sPullDelta < -effCellBench * 0.18) { p3Score += 14; intentNotes.push('AskPulled↑'); }
+        else if (aged10sPullDelta > effCellBench * 0.18) { p3Score -= 14; intentNotes.push('BidPulled↓'); }
         if (dispBullLevels > dispBearLevels) { p3Score += 10; intentNotes.push(`BuyDisp(${dispBullLevels})`); }
         else if (dispBearLevels > dispBullLevels) { p3Score -= 10; intentNotes.push(`SellDisp(${dispBearLevels})`); }
         if (nearBidRest > nearAskRest * 1.35 && nearBidRest >= effCellBench * 1.2) { p3Score += 6; intentNotes.push('BidBook↑'); }
         else if (nearAskRest > nearBidRest * 1.35 && nearAskRest >= effCellBench * 1.2) { p3Score -= 6; intentNotes.push('AskBook↓'); }
         const p3State = p3Score >= 10 ? 'BULL' : (p3Score <= -10 ? 'BEAR' : 'NEU');
-        const p3Txt = intentNotes.length ? intentNotes.join(' + ') : `10sPΔ:${fmt(aged10sPullDelta)} | Book Balanced`;
+        const p3Txt = intentNotes.length ? intentNotes.join(' + ') : `10sPΔ:${fmt(aged10sPullDelta)}`;
 
-        // =========================================================================
-        // PILLAR 4: TURN / EXIT WALLS (BID-HELD / ASK-CAP / RECLAIM / BROKEN)
-        // =========================================================================
+        // PILLAR 4: WALLS
         const nearestBidWall = activeBidWalls.filter(w => w.price <= lastC.close + domStep * 0.5).sort((a, b) => b.price - a.price)[0] || null;
         const nearestAskWall = activeAskWalls.filter(w => w.price >= lastC.close - domStep * 0.5).sort((a, b) => a.price - b.price)[0] || null;
         const freshBrkBid = brokenBidWalls.filter(w => w.age <= 2 && lastC.close < w.price - domStep * 0.3).sort((a, b) => a.age - b.age)[0] || null;
         const freshBrkAsk = brokenAskWalls.filter(w => w.age <= 2 && lastC.close > w.price + domStep * 0.3).sort((a, b) => a.age - b.age)[0] || null;
-
-        let p4Score = 0;
-        if (nearestBidWall) p4Score += Math.min(22, Math.round(nearestBidWall.x * 7));
-        if (nearestAskWall) p4Score -= Math.min(22, Math.round(nearestAskWall.x * 7));
-        if (reclaimedBidWalls.length > 0) p4Score += 14;
-        if (reclaimedAskWalls.length > 0) p4Score -= 14;
-        if (freshBrkAsk && !nearestAskWall) p4Score += 12;
-        if (freshBrkBid && !nearestBidWall) p4Score -= 12;
+        let p4Score = (nearestBidWall ? Math.min(22, Math.round(nearestBidWall.x * 7)) : 0) - (nearestAskWall ? Math.min(22, Math.round(nearestAskWall.x * 7)) : 0) + (reclaimedBidWalls.length ? 14 : 0) - (reclaimedAskWalls.length ? 14 : 0) + (freshBrkAsk && !nearestAskWall ? 12 : 0) - (freshBrkBid && !nearestBidWall ? 12 : 0);
         const p4State = p4Score >= 10 ? 'BULL' : (p4Score <= -10 ? 'BEAR' : 'NEU');
 
-        // =========================================================================
-        // FAKE MOVE / TRAP DETECTOR (AMBER ONLY — NEVER GREEN OR RED!)
-        // =========================================================================
-        const isBullTrap = (pxMove5c > domStep * 0.4) && (
-            (oiUnwinding && aged10sPullDelta >= 0)
-            || (nearestAskWall !== null && (nearestAskWall.price - lastC.close) <= domStep * 5.0 && p2Score <= 4)
-            || (aged10sPullDelta > effCellBench * 0.25 && !nearestBidWall)
-        );
-        const isShortTrap = (pxMove5c < -domStep * 0.4) && (
-            (oiUnwinding && aged10sPullDelta <= 0)
-            || (nearestBidWall !== null && (lastC.close - nearestBidWall.price) <= domStep * 5.0 && p2Score >= -4)
-            || (aged10sPullDelta < -effCellBench * 0.25 && !nearestAskWall)
-        );
+        // SPOT vs PERP + LIQUIDATIONS TRAP DETECTOR
+        const spInfo = obData.spot_perp || { spot_cvd_5m: 0, perp_cvd_5m: 0 };
+        const liq3m = obData.liq_3m || { long_usd: 0, short_usd: 0 };
+        const spotBullTrap = spInfo.perp_cvd_5m > 0 && spInfo.spot_cvd_5m < 0 && pxMove5c > domStep * 0.4;
+        const spotShortTrap = spInfo.perp_cvd_5m < 0 && spInfo.spot_cvd_5m > 0 && pxMove5c < -domStep * 0.4;
 
-        // =========================================================================
-        // UNIFIED 4-PILLAR HYSTERESIS TREND LOCK (ZERO 1-TICK FLIP!)
-        // =========================================================================
+        const isBullTrap = (pxMove5c > domStep * 0.4) && (spotBullTrap || (oiUnwinding && aged10sPullDelta >= 0) || (nearestAskWall !== null && (nearestAskWall.price - lastC.close) <= domStep * 5.0 && p2Score <= 4) || (aged10sPullDelta > effCellBench * 0.25 && !nearestBidWall));
+        const isShortTrap = (pxMove5c < -domStep * 0.4) && (spotShortTrap || (oiUnwinding && aged10sPullDelta <= 0) || (nearestBidWall !== null && (lastC.close - nearestBidWall.price) <= domStep * 5.0 && p2Score >= -4) || (aged10sPullDelta < -effCellBench * 0.25 && !nearestAskWall));
+
         const rawUnifiedScore = Math.max(-100, Math.min(100, Math.round(p1Score + p2Score + p3Score + p4Score)));
         const bullPillars = [p1State, p2State, p3State, p4State].filter(x => x === 'BULL').length;
         const bearPillars = [p1State, p2State, p3State, p4State].filter(x => x === 'BEAR').length;
@@ -4582,440 +3017,210 @@ function drawAll() {
         if (FP.ver !== dataVersion) {
             FP.ver = dataVersion;
             FP.smoothSc = Math.round(FP.smoothSc * 0.55 + rawUnifiedScore * 0.45);
-
             if (FP.trend === 'BULL') {
-                if (FP.smoothSc <= -28 && bearPillars >= 2 && !isShortTrap) {
-                    FP.trend = 'BEAR'; FP.originPx = nearestAskWall ? nearestAskWall.price : activeVah;
-                } else if (FP.smoothSc < 8) {
-                    FP.trend = 'BALANCE'; FP.originPx = null;
-                } else if (nearestBidWall && (!FP.originPx || nearestBidWall.price > FP.originPx)) {
-                    FP.originPx = nearestBidWall.price;
-                }
+                if (FP.smoothSc <= -28 && bearPillars >= 2 && !isShortTrap) { FP.trend = 'BEAR'; FP.originPx = nearestAskWall ? nearestAskWall.price : activeVah; }
+                else if (FP.smoothSc < 8) { FP.trend = 'BALANCE'; FP.originPx = null; }
+                else if (nearestBidWall && (!FP.originPx || nearestBidWall.price > FP.originPx)) FP.originPx = nearestBidWall.price;
             } else if (FP.trend === 'BEAR') {
-                if (FP.smoothSc >= 28 && bullPillars >= 2 && !isBullTrap) {
-                    FP.trend = 'BULL'; FP.originPx = nearestBidWall ? nearestBidWall.price : activeVal;
-                } else if (FP.smoothSc > -8) {
-                    FP.trend = 'BALANCE'; FP.originPx = null;
-                } else if (nearestAskWall && (!FP.originPx || nearestAskWall.price < FP.originPx)) {
-                    FP.originPx = nearestAskWall.price;
-                }
+                if (FP.smoothSc >= 28 && bullPillars >= 2 && !isBullTrap) { FP.trend = 'BULL'; FP.originPx = nearestBidWall ? nearestBidWall.price : activeVal; }
+                else if (FP.smoothSc > -8) { FP.trend = 'BALANCE'; FP.originPx = null; }
+                else if (nearestAskWall && (!FP.originPx || nearestAskWall.price < FP.originPx)) FP.originPx = nearestAskWall.price;
             } else {
-                if (FP.smoothSc >= 28 && bullPillars >= 2 && !isBullTrap) {
-                    FP.trend = 'BULL'; FP.originPx = nearestBidWall ? nearestBidWall.price : activeVal;
-                } else if (FP.smoothSc <= -28 && bearPillars >= 2 && !isShortTrap) {
-                    FP.trend = 'BEAR'; FP.originPx = nearestAskWall ? nearestAskWall.price : activeVah;
-                }
+                if (FP.smoothSc >= 28 && bullPillars >= 2 && !isBullTrap) { FP.trend = 'BULL'; FP.originPx = nearestBidWall ? nearestBidWall.price : activeVal; }
+                else if (FP.smoothSc <= -28 && bearPillars >= 2 && !isShortTrap) { FP.trend = 'BEAR'; FP.originPx = nearestAskWall ? nearestAskWall.price : activeVah; }
             }
         }
 
-        const htfBias = (htfFlow && htfFlow.bias) ? htfFlow.bias : 'NEU';
-        const htfLbl = (htfFlow && htfFlow.label) ? htfFlow.label : 'HTF:SYNC';
-        const scVal = FP.smoothSc;
-
-        // STRICT COLOR ASSIGNMENT (Green=Bull Confirm, Red=Bear Confirm, Amber=Trap/Wait, Cyan/Orange=Pullback)
-        let unifiedState = 'BALANCE';
-        let scalpFinalTxt = `⚖️ BALANCE / WAIT (Score:${scVal >= 0 ? '+' : ''}${scVal} | ${p1Txt})`;
-        let scalpFinalCol = '#ffca28'; // Amber/Gold
-        let battleWinner = `⚖️ [${tf.toUpperCase()}] VALUE BALANCE — WAIT FOR 4-PILLAR BREAKOUT`;
-        let bwCol = '#ffca28';
+        const htfBias = (htfFlow && htfFlow.bias) ? htfFlow.bias : 'NEU', htfLbl = (htfFlow && htfFlow.label) ? htfFlow.label : 'HTF:SYNC', scVal = FP.smoothSc;
+        let unifiedState = 'BALANCE', scalpFinalTxt = `⚖️ BALANCE / WAIT (${scVal >= 0 ? '+' : ''}${scVal} | ${p1Txt})`, scalpFinalCol = '#ffca28', battleWinner = `⚖️ [${tf.toUpperCase()}] BALANCE — WAIT`, bwCol = '#ffca28';
 
         if (isBullTrap && FP.trend !== 'BULL') {
-            unifiedState = 'BULL_TRAP';
-            scalpFinalTxt = `⚠️ BULL TRAP / FAKE PUMP (${fuelVerdict} | DO NOT LONG)`;
-            scalpFinalCol = '#ffab00'; // STRICT AMBER (NEVER GREEN!)
-            battleWinner = `⚠️ BULL TRAP DETECTED: ${fuelVerdict} | ${p3Txt} — AVOID LONG!`;
-            bwCol = '#ffab00';
+            unifiedState = 'BULL_TRAP'; scalpFinalTxt = `⚠️ BULL TRAP / FAKE PUMP (${spotBullTrap ? 'Spot/Perp Div' : fuelVerdict} — NO LONG)`; scalpFinalCol = '#ffab00'; battleWinner = `⚠️ BULL TRAP — AVOID LONG!`; bwCol = '#ffab00';
         } else if (isShortTrap && FP.trend !== 'BEAR') {
-            unifiedState = 'SHORT_TRAP';
-            scalpFinalTxt = `⚠️ SHORT TRAP / FAKE DUMP (${fuelVerdict} | DO NOT SHORT)`;
-            scalpFinalCol = '#ffab00'; // STRICT AMBER (NEVER RED!)
-            battleWinner = `⚠️ SHORT TRAP DETECTED: ${fuelVerdict} | ${p3Txt} — AVOID SHORT!`;
-            bwCol = '#ffab00';
+            unifiedState = 'SHORT_TRAP'; scalpFinalTxt = `⚠️ SHORT TRAP / FAKE DUMP (${spotShortTrap ? 'Spot/Perp Div' : fuelVerdict} — NO SHORT)`; scalpFinalCol = '#ffab00'; battleWinner = `⚠️ SHORT TRAP — AVOID SHORT!`; bwCol = '#ffab00';
         } else if (FP.trend === 'BULL') {
             const isPullback = (lastC.close < activePoc || lastC.close < lastC.open);
             unifiedState = isPullback ? 'BULL_PULLBACK' : 'BULL_CONFIRMED';
-            scalpFinalCol = isPullback ? '#00e5ff' : '#00e676'; // Cyan on pullback, Bright Green on confirm
-            scalpFinalTxt = isPullback
-                ? `📈 UPTREND PULLBACK (+${scVal} | Hold > ${FP.originPx ? FP.originPx.toFixed(dec) : activeVal.toFixed(dec)})`
-                : `🟢 BULL CONFIRMED (+${scVal} | ${bullPillars}/4 Pillars | ${fuelVerdict})`;
-            battleWinner = isPullback
-                ? `📈 UPTREND INTACT (Temp Halt) — Hold Above ${FP.originPx ? FP.originPx.toFixed(dec) : activeVal.toFixed(dec)}`
-                : `🟢 REAL UPTREND: ${p1Txt} + ${fuelVerdict} + ${p3Txt}`;
+            scalpFinalCol = isPullback ? '#00e5ff' : '#00e676';
+            scalpFinalTxt = isPullback ? `📈 UPTREND PULLBACK (+${scVal} | Hold > ${FP.originPx ? FP.originPx.toFixed(dec) : activeVal.toFixed(dec)})` : `🟢 BULL CONFIRMED (+${scVal} | ${bullPillars}/4 | ${fuelVerdict})`;
+            battleWinner = isPullback ? `📈 UPTREND PULLBACK — Hold > ${FP.originPx ? FP.originPx.toFixed(dec) : activeVal.toFixed(dec)}` : `🟢 REAL UPTREND: ${p1Txt} + ${fuelVerdict}`;
             bwCol = scalpFinalCol;
         } else if (FP.trend === 'BEAR') {
             const isPullback = (lastC.close > activePoc || lastC.close > lastC.open);
             unifiedState = isPullback ? 'BEAR_PULLBACK' : 'BEAR_CONFIRMED';
-            scalpFinalCol = isPullback ? '#ff9100' : '#ff1744'; // Orange on pullback, Bright Red on confirm
-            scalpFinalTxt = isPullback
-                ? `📉 DOWNTREND PULLBACK (${scVal} | Hold < ${FP.originPx ? FP.originPx.toFixed(dec) : activeVah.toFixed(dec)})`
-                : `🔴 SHORT CONFIRMED (${scVal} | ${bearPillars}/4 Pillars | ${fuelVerdict})`;
-            battleWinner = isPullback
-                ? `📉 DOWNTREND INTACT (Temp Halt) — Hold Below ${FP.originPx ? FP.originPx.toFixed(dec) : activeVah.toFixed(dec)}`
-                : `🔴 REAL DOWNTREND: ${p1Txt} + ${fuelVerdict} + ${p3Txt}`;
+            scalpFinalCol = isPullback ? '#ff9100' : '#ff1744';
+            scalpFinalTxt = isPullback ? `📉 DOWNTREND PULLBACK (${scVal} | Hold < ${FP.originPx ? FP.originPx.toFixed(dec) : activeVah.toFixed(dec)})` : `🔴 SHORT CONFIRMED (${scVal} | ${bearPillars}/4 | ${fuelVerdict})`;
+            battleWinner = isPullback ? `📉 DOWNTREND PULLBACK — Hold < ${FP.originPx ? FP.originPx.toFixed(dec) : activeVah.toFixed(dec)}` : `🔴 REAL DOWNTREND: ${p1Txt} + ${fuelVerdict}`;
             bwCol = scalpFinalCol;
         }
 
         const intraFinalCol = htfBias === 'BULL' ? '#00e676' : (htfBias === 'BEAR' ? '#ff1744' : '#ffca28');
-        const intraFinalTxt = `${htfLbl} | ${oiTxt}`;
+        const intraFinalTxt = `${htfLbl} | SP:${fmt(spInfo.spot_cvd_5m)}/${fmt(spInfo.perp_cvd_5m)} | 💥L:${(liq3m.long_usd/1000).toFixed(0)}k S:${(liq3m.short_usd/1000).toFixed(0)}k`;
 
-        const vBox = document.getElementById('masterVerdictBox');
-        const vTitle = document.getElementById('masterVerdictTitle');
-        const vReasons = document.getElementById('masterVerdictReasons');
+        const vBox = document.getElementById('masterVerdictBox'), vTitle = document.getElementById('masterVerdictTitle'), vReasons = document.getElementById('masterVerdictReasons');
         if (vBox && vTitle) {
-            vTitle.style.whiteSpace = 'nowrap';
-            vTitle.style.overflow = 'hidden';
-            vTitle.style.textOverflow = 'ellipsis';
+            vTitle.style.whiteSpace = 'nowrap'; vTitle.style.overflow = 'hidden'; vTitle.style.textOverflow = 'ellipsis';
             vBox.style.borderColor = scalpFinalCol;
-            vBox.style.background = unifiedState === 'BULL_CONFIRMED' ? 'rgba(0, 230, 118, 0.14)' : (unifiedState === 'BEAR_CONFIRMED' ? 'rgba(255, 23, 68, 0.14)' : 'rgba(20, 25, 38, 0.92)');
+            vBox.style.background = unifiedState === 'BULL_CONFIRMED' ? 'rgba(0,230,118,0.14)' : (unifiedState === 'BEAR_CONFIRMED' ? 'rgba(255,23,68,0.14)' : 'rgba(20,25,38,0.92)');
             vTitle.innerHTML = `<span style="color:${scalpFinalCol};font-weight:bold;">⚡ [${tf.toUpperCase()}]: ${scalpFinalTxt}</span><span style="color:#546e7a;margin:0 8px;">|</span><span style="color:${intraFinalCol};font-weight:bold;">${intraFinalTxt}</span>`;
             if (vReasons) { vReasons.style.display = 'none'; vReasons.innerText = ''; }
         }
 
-        const allMags = nakedPocs.map(n => ({ p: n.price, lbl: `nPOC:${n.price.toFixed(dec)}` }))
-            .concat(unfinishedLevels.map(u => ({ p: u.price, lbl: `${u.type}:${u.price.toFixed(dec)}` })));
+        const allMags = nakedPocs.map(n => ({ p: n.price, lbl: `nPOC:${n.price.toFixed(dec)}` })).concat(unfinishedLevels.map(u => ({ p: u.price, lbl: `${u.type}:${u.price.toFixed(dec)}` })));
         const magAbove = allMags.filter(m => m.p > lastC.close).sort((a, b) => a.p - b.p)[0] || null;
         const magBelow = allMags.filter(m => m.p < lastC.close).sort((a, b) => b.p - a.p)[0] || null;
 
         const scalpMeterList = [
-            { name: '1. [Pillar 1] Trend & Value (POC + VAH/VAL)', state: p1State, val: `${p1Txt} (${p1Score >= 0 ? '+' : ''}${p1Score}pt)` },
-            { name: '2. [Pillar 2] Fuel Check (OI + 5c CVD)', state: p2State, val: `${fuelVerdict} | CVD5c:${fmt(cvd5c)} (${p2Score >= 0 ? '+' : ''}${p2Score}pt)` },
-            { name: '3. [Pillar 3] Live Intent (DOM + 10sPΔ + Disp)', state: p3State, val: `${p3Txt} (${p3Score >= 0 ? '+' : ''}${p3Score}pt)` },
-            { name: '4. [Pillar 4] Turn/Exit Walls (BID-HELD / ASK-CAP)', state: p4State, val: `Bid:${nearestBidWall ? nearestBidWall.price.toFixed(dec) : '--'} | Ask:${nearestAskWall ? nearestAskWall.price.toFixed(dec) : '--'} (${p4Score >= 0 ? '+' : ''}${p4Score}pt)` },
-            { name: '5. Fake Move / Trap Radar (Amber = Warning)', state: 'NEU', val: isBullTrap ? '⚠️ BULL TRAP (NO LONG)' : (isShortTrap ? '⚠️ SHORT TRAP (NO SHORT)' : '✅ NO TRAP') },
-            { name: '6. Locked Trend & Origin Invalidation', state: FP.trend === 'BULL' ? 'BULL' : (FP.trend === 'BEAR' ? 'BEAR' : 'NEU'), val: `${FP.trend} | Inval:${FP.originPx ? FP.originPx.toFixed(dec) : '--'} | Smooth:${scVal}` }
+            { name: '1. [Pillar 1] Trend & Value (POC + VA)', state: p1State, val: `${p1Txt} (${p1Score}pt)` },
+            { name: '2. [Pillar 2] Fuel (OI + 5c CVD)', state: p2State, val: `${fuelVerdict} | CVD5c:${fmt(cvd5c)}` },
+            { name: '3. [Pillar 3] Intent (DOM + 10sPΔ)', state: p3State, val: `${p3Txt} (${p3Score}pt)` },
+            { name: '4. [Pillar 4] Walls (BID-HELD / ASK-CAP)', state: p4State, val: `B:${nearestBidWall ? nearestBidWall.price.toFixed(dec) : '--'} | A:${nearestAskWall ? nearestAskWall.price.toFixed(dec) : '--'}` },
+            { name: '5. Spot vs Perp (5m CVD)', state: spotBullTrap ? 'BEAR' : (spotShortTrap ? 'BULL' : 'NEU'), val: `Spot:${fmt(spInfo.spot_cvd_5m)} | Perp:${fmt(spInfo.perp_cvd_5m)}` },
+            { name: '6. Fake Move / Trap Radar', state: 'NEU', val: isBullTrap ? '⚠️ BULL TRAP' : (isShortTrap ? '⚠️ SHORT TRAP' : '✅ CLEAN') }
         ];
-
         const intraMeterList = [
-            { name: '1. HTF Context (Non-Blocking)', state: htfBias === 'BULL' ? 'BULL' : (htfBias === 'BEAR' ? 'BEAR' : 'NEU'), val: `${htfLbl} (Score:${htfFlow.score || 0})` },
+            { name: '1. HTF Context', state: htfBias === 'BULL' ? 'BULL' : (htfBias === 'BEAR' ? 'BEAR' : 'NEU'), val: `${htfLbl}` },
             { name: '2. Live Open Interest', state: 'NEU', val: oiTxt },
-            { name: '3. Active Value Area (VAH / POC / VAL)', state: p1State, val: `${activeVah.toFixed(dec)} / ${activePoc.toFixed(dec)} / ${activeVal.toFixed(dec)}` },
-            { name: '4. Nearest Target Magnets (TP)', state: 'NEU', val: `Up:${magAbove ? magAbove.lbl : '--'} | Dn:${magBelow ? magBelow.lbl : '--'}` },
-            { name: '5. Session CVD & Live RVOL', state: (macroInfo && macroInfo.totalCvd > 0) ? 'BULL' : ((macroInfo && macroInfo.totalCvd < 0) ? 'BEAR' : 'NEU'), val: `CVD:${macroInfo ? fmt(macroInfo.totalCvd) : 0} | RVOL:${effRvol.toFixed(1)}x` },
-            { name: '6. Persistent Swing SMT (30c)', state: smtState.bias === 1 ? 'BULL' : (smtState.bias === -1 ? 'BEAR' : 'NEU'), val: smtState.text }
+            { name: '3. Liquidations (3m USD)', state: 'NEU', val: `Long:$${(liq3m.long_usd/1000).toFixed(1)}k | Short:$${(liq3m.short_usd/1000).toFixed(1)}k` },
+            { name: '4. Nearest Magnets (TP)', state: 'NEU', val: `Up:${magAbove ? magAbove.lbl : '--'} | Dn:${magBelow ? magBelow.lbl : '--'}` },
+            { name: '5. Session CVD & RVOL', state: macroInfo.totalCvd > 0 ? 'BULL' : (macroInfo.totalCvd < 0 ? 'BEAR' : 'NEU'), val: `CVD:${fmt(macroInfo.totalCvd)} | RVOL:${effRvol.toFixed(1)}x` },
+            { name: '6. Persistent Swing SMT', state: smtState.bias === 1 ? 'BULL' : (smtState.bias === -1 ? 'BEAR' : 'NEU'), val: smtState.text }
         ];
 
-        const sBullCnt = scalpMeterList.filter(x => x.state === 'BULL').length;
-        const sBearCnt = scalpMeterList.filter(x => x.state === 'BEAR').length;
-        const sNeuCnt = scalpMeterList.filter(x => x.state === 'NEU').length;
-        const iBullCnt = intraMeterList.filter(x => x.state === 'BULL').length;
-        const iBearCnt = intraMeterList.filter(x => x.state === 'BEAR').length;
-        const iNeuCnt = intraMeterList.filter(x => x.state === 'NEU').length;
+        const sBullCnt = scalpMeterList.filter(x => x.state === 'BULL').length, sBearCnt = scalpMeterList.filter(x => x.state === 'BEAR').length, sNeuCnt = scalpMeterList.filter(x => x.state === 'NEU').length;
+        const iBullCnt = intraMeterList.filter(x => x.state === 'BULL').length, iBearCnt = intraMeterList.filter(x => x.state === 'BEAR').length, iNeuCnt = intraMeterList.filter(x => x.state === 'NEU').length;
 
         if (meterModal && meterModal.style.display === 'block') {
             const renderRows = list => list.map(item => {
-                const badge = item.state === 'BULL'
-                    ? '<span style="color:#00e676;font-weight:bold;">🟢 BULL</span>'
-                    : (item.state === 'BEAR' ? '<span style="color:#ff1744;font-weight:bold;">🔴 BEAR</span>' : '<span style="color:#ffca28;">🟡 INFO/WAIT</span>');
-                return `<div style="display:flex;justify-content:space-between;border-bottom:1px solid #1e2638;padding:4px 0;font-size:11px;">
-                    <span>${item.name}</span>
-                    <span><code style="color:#90a4ae;margin-right:6px;">${item.val}</code>${badge}</span>
-                </div>`;
+                const badge = item.state === 'BULL' ? '<span style="color:#00e676;font-weight:bold;">🟢 BULL</span>' : (item.state === 'BEAR' ? '<span style="color:#ff1744;font-weight:bold;">🔴 BEAR</span>' : '<span style="color:#ffca28;">🟡 INFO</span>');
+                return `<div style="display:flex;justify-content:space-between;border-bottom:1px solid #1e2638;padding:4px 0;font-size:11px;"><span>${item.name}</span><span><code style="color:#90a4ae;margin-right:6px;">${item.val}</code>${badge}</span></div>`;
             }).join('');
-
             document.getElementById('meterModalBody').innerHTML = `
-                <div class="rule-sec" style="grid-column: 1 / -1; border-color:${scalpFinalCol}; background:#0e1422;">
-                    <h4 style="color:${scalpFinalCol};">🏛️ 4-PILLAR UNIFIED ORDERFLOW VERDICT (ZERO TICK-FLIP)</h4>
-                    <div style="display:flex; flex-wrap:wrap; gap:14px; font-size:11.5px; line-height:1.6;">
-                        <span><b>Decision:</b> <code style="color:${scalpFinalCol};">${scalpFinalTxt}</code></span>
-                        <span><b>HTF:</b> <code style="color:${intraFinalCol};">${htfLbl}</code></span>
-                        <span><b>OI:</b> <code style="color:#69f0ae;">${oiTxt}</code></span>
-                    </div>
+                <div class="rule-sec" style="grid-column:1 / -1;border-color:${scalpFinalCol};background:#0e1422;">
+                    <h4 style="color:${scalpFinalCol};">🏛️ V6 UNIFIED ORDERFLOW VERDICT</h4>
+                    <div style="font-size:11.5px;"><b>Decision:</b> <code style="color:${scalpFinalCol};">${scalpFinalTxt}</code> | <b>Context:</b> <code style="color:${intraFinalCol};">${intraFinalTxt}</code></div>
                 </div>
-                <div class="rule-sec" style="border-color:${scalpFinalCol};">
-                    <h4 style="color:${scalpFinalCol};">⚡ [${tf.toUpperCase()}] 4-PILLAR CORE BREAKDOWN</h4>
-                    ${renderRows(scalpMeterList)}
-                </div>
-                <div class="rule-sec" style="border-color:${intraFinalCol};">
-                    <h4 style="color:${intraFinalCol};">🌊 CONTEXT, VALUE AREA &amp; MAGNETS</h4>
-                    ${renderRows(intraMeterList)}
-                </div>
-            `;
+                <div class="rule-sec" style="border-color:${scalpFinalCol};"><h4 style="color:${scalpFinalCol};">⚡ [${tf.toUpperCase()}] CORE</h4>${renderRows(scalpMeterList)}</div>
+                <div class="rule-sec" style="border-color:${intraFinalCol};"><h4 style="color:${intraFinalCol};">🌊 CONTEXT &amp; MAGNETS</h4>${renderRows(intraMeterList)}</div>`;
         }
 
         latestEngineSummary = {
-            symbol: symbol,
-            timeframe: tf,
-            live_price: lastC.close,
-            unified_state: unifiedState,
-            unified_verdict: scalpFinalTxt,
-            unified_smooth_score: scVal,
+            symbol, timeframe: tf, live_price: lastC.close, unified_state: unifiedState, unified_verdict: scalpFinalTxt, unified_smooth_score: scVal,
             locked_trend: { direction: FP.trend, origin_invalidation: FP.originPx },
-            fake_move_alerts: { bull_trap_fake_pump: isBullTrap, short_trap_fake_dump: isShortTrap },
+            fake_move_alerts: { bull_trap_fake_pump: isBullTrap, short_trap_fake_dump: isShortTrap, spot_bull_trap: spotBullTrap, spot_short_trap: spotShortTrap },
+            spot_perp_5m: spInfo, liq_3m_usd: liq3m,
             pillars: {
                 p1_value_trend: { state: p1State, score: p1Score, detail: p1Txt, vah: activeVah, poc: activePoc, val: activeVal },
                 p2_fuel_oi_cvd: { state: p2State, score: p2Score, verdict: fuelVerdict, cvd_5c: Math.round(cvd5c), oi_label: oiTxt },
-                p3_live_intent: { state: p3State, score: p3Score, detail: p3Txt, pull_10s_delta: Math.round(aged10sPullDelta), disp_bull: dispBullLevels, disp_bear: dispBearLevels, book_bids: Math.round(nearBidRest), book_asks: Math.round(nearAskRest) },
+                p3_live_intent: { state: p3State, score: p3Score, detail: p3Txt, pull_10s_delta: Math.round(aged10sPullDelta), book_bids: Math.round(nearBidRest), book_asks: Math.round(nearAskRest) },
                 p4_turn_walls: { state: p4State, score: p4Score, bid_held: nearestBidWall, ask_cap: nearestAskWall, broken_bid: freshBrkBid, broken_ask: freshBrkAsk }
             },
-            recent_8_candles: candles.slice(-8).map(x => ({
-                t: new Date(x.start).toTimeString().slice(0, 5),
-                o: x.open, h: x.high, l: x.low, c: x.close,
-                vol: Math.round(x.volume || 0), rvol: Number(((x.volume || 0) / avgFlowVol).toFixed(2)),
-                delta: Math.round(x.delta || 0), poc: x.poc
-            })),
-            htf_context: htfFlow,
-            swing_smt: smtState.text,
+            recent_8_candles: candles.slice(-8).map(x => ({ t: new Date(x.start).toTimeString().slice(0, 5), o: x.open, h: x.high, l: x.low, c: x.close, vol: Math.round(x.volume || 0), rvol: Number(((x.volume || 0) / avgFlowVol).toFixed(2)), delta: Math.round(x.delta || 0), poc: x.poc })),
+            htf_context: htfFlow, swing_smt: smtState.text,
             targets: { mag_above: magAbove ? magAbove.lbl : null, mag_below: magBelow ? magBelow.lbl : null, cdh: dayLevels.cdh, cdl: dayLevels.cdl }
         };
 
         if (!showDOM || domW <= 0) return;
 
-        const domX = chartW + yAxisW;
-        ctx.fillStyle = '#0a0d14';
-        ctx.fillRect(domX, 0, domW, H);
-        ctx.strokeStyle = '#00e5ff';
-        ctx.lineWidth = 1;
-        ctx.beginPath(); ctx.moveTo(domX, 0); ctx.lineTo(domX, H); ctx.stroke();
+        const domX = chartW + yAxisW, headerH = 92;
+        ctx.fillStyle = '#0a0d14'; ctx.fillRect(domX, 0, domW, H);
+        ctx.strokeStyle = '#00e5ff'; ctx.lineWidth = 1; ctx.beginPath(); ctx.moveTo(domX, 0); ctx.lineTo(domX, H); ctx.stroke();
+        ctx.fillStyle = '#141926'; ctx.fillRect(domX + 1, 0, domW - 1, headerH);
+        ctx.strokeStyle = '#263147'; ctx.beginPath(); ctx.moveTo(domX, headerH); ctx.lineTo(domX + domW, headerH); ctx.stroke();
 
-        const headerH = 92;
-        ctx.fillStyle = '#141926';
-        ctx.fillRect(domX + 1, 0, domW - 1, headerH);
-        ctx.strokeStyle = '#263147';
-        ctx.beginPath(); ctx.moveTo(domX, headerH); ctx.lineTo(domX + domW, headerH); ctx.stroke();
+        ctx.font = 'bold 8.5px monospace'; ctx.textAlign = 'left'; ctx.textBaseline = 'middle';
+        ctx.fillStyle = '#00e5ff'; ctx.fillText(`⚡DOM:${fmt(totExecBuy)}B/${fmt(totExecSell)}S msΔ:${msLiveDomDelta >= 0 ? '+' : ''}${fmt(msLiveDomDelta)} [${msSrvLabel}]`, domX + 6, 11);
+        ctx.fillStyle = bwCol; ctx.fillText(battleWinner, domX + 6, 25);
 
-        ctx.font = 'bold 8.5px monospace';
-        ctx.textAlign = 'left';
-        ctx.textBaseline = 'middle';
-        ctx.fillStyle = '#00e5ff';
-        ctx.fillText(`⚡DOM:${fmt(totExecBuy)}B/${fmt(totExecSell)}S msΔ:${msLiveDomDelta >= 0 ? '+' : ''}${fmt(msLiveDomDelta)} [${msSrvLabel}]`, domX + 6, 11);
+        const halfBoxW = Math.floor((domW - 20) * 0.5), b1X = domX + 6, b2X = b1X + halfBoxW + 6, bY = 35, bH = 36;
+        ctx.fillStyle = '#0e131d'; ctx.fillRect(b1X, bY, halfBoxW, bH); ctx.strokeStyle = scalpFinalCol; ctx.lineWidth = 1.2; ctx.strokeRect(b1X, bY, halfBoxW, bH);
+        ctx.textAlign = 'center'; ctx.font = 'bold 8px monospace'; ctx.fillStyle = '#cfd8dc'; ctx.fillText(`⚡${tf.toUpperCase()} [🟢${sBullCnt} 🔴${sBearCnt} ⚪${sNeuCnt}]`, b1X + halfBoxW * 0.5, bY + 10);
+        ctx.font = 'bold 9px monospace'; ctx.fillStyle = scalpFinalCol; ctx.fillText(scalpFinalTxt.slice(0, 30), b1X + halfBoxW * 0.5, bY + 25);
 
-        ctx.fillStyle = bwCol;
-        ctx.fillText(battleWinner, domX + 6, 25);
+        ctx.fillStyle = '#0e131d'; ctx.fillRect(b2X, bY, halfBoxW, bH); ctx.strokeStyle = intraFinalCol; ctx.strokeRect(b2X, bY, halfBoxW, bH);
+        ctx.font = 'bold 8px monospace'; ctx.fillStyle = '#cfd8dc'; ctx.fillText(`🌊SP/LIQ [🟢${iBullCnt} 🔴${iBearCnt} ⚪${iNeuCnt}]`, b2X + halfBoxW * 0.5, bY + 10);
+        ctx.font = 'bold 9px monospace'; ctx.fillStyle = intraFinalCol; ctx.fillText(intraFinalTxt.slice(0, 30), b2X + halfBoxW * 0.5, bY + 25);
 
-        const boxGap = 6;
-        const halfBoxW = Math.floor((domW - 14 - boxGap) * 0.5);
-        const b1X = domX + 6;
-        const b2X = b1X + halfBoxW + boxGap;
-        const bY = 35;
-        const bH = 36;
+        const pxScaleW = isMobile ? 64 : 78, battleAreaW = domW - pxScaleW, halfBattleW = battleAreaW * 0.5, domSpineX = domX + halfBattleW, domPxScaleX = domX + battleAreaW;
+        ctx.fillStyle = '#90a4ae'; ctx.font = 'bold 8px monospace'; ctx.textAlign = 'center';
+        ctx.fillText('◀ BID [S | ✅/⏳/💔 | 🧊/🎭]', domX + halfBattleW * 0.5, 82);
+        ctx.fillText('ASK [B | ✅/⏳/💔 | 🧊/🎭] ▶', domSpineX + halfBattleW * 0.5, 82);
+        ctx.fillStyle = '#ffeb3b'; ctx.fillText('PRICE', domPxScaleX + pxScaleW * 0.5, 82);
 
-        ctx.fillStyle = '#0e131d';
-        ctx.fillRect(b1X, bY, halfBoxW, bH);
-        ctx.strokeStyle = scalpFinalCol;
-        ctx.lineWidth = 1.2;
-        ctx.strokeRect(b1X, bY, halfBoxW, bH);
-
-        ctx.textAlign = 'center';
-        ctx.font = 'bold 8px monospace';
-        ctx.fillStyle = '#cfd8dc';
-        ctx.fillText(`⚡${tf.toUpperCase()} 3-BEAT [🟢${sBullCnt} 🔴${sBearCnt} ⚪${sNeuCnt}]`, b1X + halfBoxW * 0.5, bY + 10);
-        ctx.font = 'bold 9px monospace';
-        ctx.fillStyle = scalpFinalCol;
-        ctx.fillText(scalpFinalTxt.slice(0, 32), b1X + halfBoxW * 0.5, bY + 25);
-
-        ctx.fillStyle = '#0e131d';
-        ctx.fillRect(b2X, bY, halfBoxW, bH);
-        ctx.strokeStyle = intraFinalCol;
-        ctx.lineWidth = 1.2;
-        ctx.strokeRect(b2X, bY, halfBoxW, bH);
-
-        ctx.font = 'bold 8px monospace';
-        ctx.fillStyle = '#cfd8dc';
-        ctx.fillText(`🌊HTF & OI [🟢${iBullCnt} 🔴${iBearCnt} ⚪${iNeuCnt}]`, b2X + halfBoxW * 0.5, bY + 10);
-        ctx.font = 'bold 9px monospace';
-        ctx.fillStyle = intraFinalCol;
-        ctx.fillText(intraFinalTxt.slice(0, 32), b2X + halfBoxW * 0.5, bY + 25);
-
-        const pxScaleW = isMobile ? 64 : 78;
-        const battleAreaW = domW - pxScaleW;
-        const halfBattleW = battleAreaW * 0.5;
-        const domSpineX = domX + halfBattleW;
-        const domPxScaleX = domX + battleAreaW;
-
-        ctx.fillStyle = '#90a4ae';
-        ctx.font = 'bold 8px monospace';
-        ctx.textAlign = 'center';
-        ctx.fillText('◀ BID [S | ✅/⏳/💔WALL | 🎭10s]', domX + halfBattleW * 0.5, 82);
-        ctx.fillText('ASK [B | ✅/⏳/💔WALL | 🎭10s] ▶', domSpineX + halfBattleW * 0.5, 82);
-        ctx.fillStyle = '#ffeb3b';
-        ctx.fillText('PRICE', domPxScaleX + pxScaleW * 0.5, 82);
-
-        const rH = 24;
-        const maxVisDomRows = Math.max(1, Math.floor((H - headerH - 6) / rH));
+        const rH = 24, maxVisDomRows = Math.max(1, Math.floor((H - headerH - 6) / rH));
         const startIdx = Math.max(0, Math.min(Math.max(0, activeDomRows.length - maxVisDomRows), Math.floor((activeDomRows.length - maxVisDomRows) * 0.5 - domScrollRows)));
-        const visibleSlice = activeDomRows.slice(startIdx, startIdx + maxVisDomRows);
-
         let ry = headerH + 2;
 
-        visibleSlice.forEach((row, idx) => {
-            const {
-                p, bRest, aRest, st, rawD,
-                aged10sBp, aged10sAp, aged10sBidAbs, aged10sAskAbs,
-                msFlashBp, msFlashAp, totRawBp, totRawAp,
-                mag, bidHeldAlive, askCapAlive, absBidAlive, absAskAlive, brkBidAlive, brkAskAlive, reclaimBidAlive, reclaimAskAlive
-            } = row;
+        activeDomRows.slice(startIdx, startIdx + maxVisDomRows).forEach((row, idx) => {
+            const { p, bRest, aRest, st, rawD, aged10sBp, aged10sAp, aged10sBidAbs, aged10sAskAbs, msFlashBp, msFlashAp, totRawBp, totRawAp, mag, bidHeldAlive, askCapAlive, absBidAlive, absAskAlive, brkBidAlive, brkAskAlive, reclaimBidAlive, reclaimAskAlive } = row;
             const isCurrentRow = Math.abs(p - liveCenterP) < domStep * 0.4;
-
-            ctx.fillStyle = isCurrentRow ? 'rgba(255, 235, 59, 0.16)' : (idx % 2 === 0 ? '#0c1018' : '#101520');
+            ctx.fillStyle = isCurrentRow ? 'rgba(255,235,59,0.16)' : (idx % 2 === 0 ? '#0c1018' : '#101520');
             ctx.fillRect(domX + 1, ry, domW - 1, rH);
 
             const bSpoofPct = (aged10sBp + st.sell) > 0 ? Math.round((aged10sBp / (aged10sBp + st.sell)) * 100) : 0;
             const aSpoofPct = (aged10sAp + st.buy) > 0 ? Math.round((aged10sAp / (aged10sAp + st.buy)) * 100) : 0;
-            const row10sPDelta = aged10sBp - aged10sAp;
-            const rowMsDelta = ((rawD.msBidAdd || 0) - msFlashBp) - ((rawD.msAskAdd || 0) - msFlashAp);
 
-            const execSellRatio = Math.min(1, st.sell / maxRowVal);
-            if (st.sell > 0) {
-                ctx.fillStyle = 'rgba(255, 23, 68, 0.55)';
-                ctx.fillRect(domSpineX - halfBattleW * execSellRatio, ry + 2, halfBattleW * execSellRatio, 10);
-            }
-            const pullBidRatio = Math.min(1, totRawBp / maxRowVal);
-            if (totRawBp > 0) {
-                ctx.fillStyle = aged10sBp > 0 ? 'rgba(255, 64, 129, 0.45)' : 'rgba(255, 128, 171, 0.25)';
-                ctx.fillRect(domSpineX - halfBattleW * pullBidRatio, ry + 12, halfBattleW * pullBidRatio, 10);
-            }
+            if (st.sell > 0) { ctx.fillStyle = 'rgba(255,23,68,0.55)'; ctx.fillRect(domSpineX - halfBattleW * Math.min(1, st.sell / maxRowVal), ry + 2, halfBattleW * Math.min(1, st.sell / maxRowVal), 10); }
+            if (totRawBp > 0) { ctx.fillStyle = aged10sBp > 0 ? 'rgba(255,64,129,0.45)' : 'rgba(255,128,171,0.25)'; ctx.fillRect(domSpineX - halfBattleW * Math.min(1, totRawBp / maxRowVal), ry + 12, halfBattleW * Math.min(1, totRawBp / maxRowVal), 10); }
 
-            ctx.textAlign = 'right';
-            ctx.textBaseline = 'middle';
-            ctx.font = 'bold 8px monospace';
+            ctx.textAlign = 'right'; ctx.textBaseline = 'middle'; ctx.font = 'bold 8px monospace';
             ctx.fillStyle = reclaimBidAlive ? '#00e676' : (bidHeldAlive ? '#00e5ff' : (absBidAlive ? '#ffeb3b' : (brkBidAlive ? '#ff4081' : '#ff8a80')));
-            const winBidTag = reclaimBidAlive ? '🔥SWP-RCLM ' : (bidHeldAlive ? '✅BID-HELD ' : (absBidAlive ? '⏳ABS-BID ' : (brkBidAlive ? '💔BRK-BID ' : '')));
-            ctx.fillText(`${winBidTag}S:${fmt(st.sell)} (Rest:${fmt(bRest)})`, domSpineX - 4, ry + 7);
+            const winBidTag = reclaimBidAlive ? '🔥RCLM ' : (bidHeldAlive ? '✅HELD ' : (absBidAlive ? '⏳ABS ' : (brkBidAlive ? '💔BRK ' : '')));
+            ctx.fillText(`${winBidTag}S:${fmt(st.sell)} (R:${fmt(bRest)})`, domSpineX - 4, ry + 7);
 
-            const validBidIce = (bidHeldAlive || reclaimBidAlive) ? rawD.iceBid : 0;
-            if (aged10sBp > 0 || aged10sBidAbs > 0 || msFlashBp > 0 || validBidIce > 0) {
-                ctx.font = bSpoofPct >= 55 ? 'bold 7.5px monospace' : '7.5px monospace';
-                ctx.fillStyle = aged10sBp > 0 ? '#ff4081' : (aged10sBidAbs > 0 ? '#00e5ff' : '#90a4ae');
-                const iceTag = validBidIce > 0 ? `🧊+${fmt(validBidIce)} ` : '';
-                const abs10sTag = aged10sBidAbs > 0 ? `🛡️10sAbs:${fmt(aged10sBidAbs)} ` : '';
-                const pull10sTag = aged10sBp > 0 ? `🎭10sP:${fmt(aged10sBp)}(${bSpoofPct}%) ` : '';
-                const msTag = msFlashBp > 0 ? `⚡msF:${fmt(msFlashBp)}` : '';
-                ctx.fillText(`${iceTag}${abs10sTag}${pull10sTag}${msTag}`.trim(), domSpineX - 4, ry + 18);
+            if (aged10sBp > 0 || aged10sBidAbs > 0 || msFlashBp > 0 || rawD.iceBid > 0) {
+                ctx.font = '7.5px monospace'; ctx.fillStyle = rawD.iceBid > 0 ? '#00e5ff' : (aged10sBp > 0 ? '#ff4081' : '#90a4ae');
+                ctx.fillText(`${rawD.iceBid > 0 ? `🧊+${fmt(rawD.iceBid)} ` : ''}${aged10sBp > 0 ? `🎭10sP:${fmt(aged10sBp)}(${bSpoofPct}%) ` : ''}${msFlashBp > 0 ? `⚡F:${fmt(msFlashBp)}` : ''}`.trim(), domSpineX - 4, ry + 18);
             }
 
-            const execBuyRatio = Math.min(1, st.buy / maxRowVal);
-            if (st.buy > 0) {
-                ctx.fillStyle = 'rgba(0, 230, 118, 0.55)';
-                ctx.fillRect(domSpineX, ry + 2, halfBattleW * execBuyRatio, 10);
-            }
-            const pullAskRatio = Math.min(1, totRawAp / maxRowVal);
-            if (totRawAp > 0) {
-                ctx.fillStyle = aged10sAp > 0 ? 'rgba(224, 64, 251, 0.45)' : 'rgba(234, 128, 252, 0.25)';
-                ctx.fillRect(domSpineX, ry + 12, halfBattleW * pullAskRatio, 10);
-            }
+            if (st.buy > 0) { ctx.fillStyle = 'rgba(0,230,118,0.55)'; ctx.fillRect(domSpineX, ry + 2, halfBattleW * Math.min(1, st.buy / maxRowVal), 10); }
+            if (totRawAp > 0) { ctx.fillStyle = aged10sAp > 0 ? 'rgba(224,64,251,0.45)' : 'rgba(234,128,252,0.25)'; ctx.fillRect(domSpineX, ry + 12, halfBattleW * Math.min(1, totRawAp / maxRowVal), 10); }
 
-            ctx.textAlign = 'left';
-            ctx.font = 'bold 8px monospace';
+            ctx.textAlign = 'left'; ctx.font = 'bold 8px monospace';
             ctx.fillStyle = reclaimAskAlive ? '#ff5252' : (askCapAlive ? '#ff9100' : (absAskAlive ? '#ffeb3b' : (brkAskAlive ? '#00e5ff' : '#69f0ae')));
-            const winAskTag = reclaimAskAlive ? ' 🔥SWP-REJ' : (askCapAlive ? ' ✅ASK-CAP' : (absAskAlive ? ' ⏳ABS-ASK' : (brkAskAlive ? ' 💔BRK-ASK' : '')));
-            ctx.fillText(`B:${fmt(st.buy)} (Rest:${fmt(aRest)})${winAskTag}`, domSpineX + 4, ry + 7);
+            const winAskTag = reclaimAskAlive ? ' 🔥REJ' : (askCapAlive ? ' ✅CAP' : (absAskAlive ? ' ⏳ABS' : (brkAskAlive ? ' 💔BRK' : '')));
+            ctx.fillText(`B:${fmt(st.buy)} (R:${fmt(aRest)})${winAskTag}`, domSpineX + 4, ry + 7);
 
-            const validAskIce = (askCapAlive || reclaimAskAlive) ? rawD.iceAsk : 0;
-            if (aged10sAp > 0 || aged10sAskAbs > 0 || msFlashAp > 0 || validAskIce > 0) {
-                ctx.font = aSpoofPct >= 55 ? 'bold 7.5px monospace' : '7.5px monospace';
-                ctx.fillStyle = aged10sAp > 0 ? '#e040fb' : (aged10sAskAbs > 0 ? '#ff9100' : '#90a4ae');
-                const iceTag = validAskIce > 0 ? `🧊+${fmt(validAskIce)} ` : '';
-                const abs10sTag = aged10sAskAbs > 0 ? `🛡️10sAbs:${fmt(aged10sAskAbs)} ` : '';
-                const pull10sTag = aged10sAp > 0 ? `🎭10sP:${fmt(aged10sAp)}(${aSpoofPct}%) ` : '';
-                const msTag = msFlashAp > 0 ? `⚡msF:${fmt(msFlashAp)}` : '';
-                ctx.fillText(`${iceTag}${abs10sTag}${pull10sTag}${msTag}`.trim(), domSpineX + 4, ry + 18);
+            if (aged10sAp > 0 || aged10sAskAbs > 0 || msFlashAp > 0 || rawD.iceAsk > 0) {
+                ctx.font = '7.5px monospace'; ctx.fillStyle = rawD.iceAsk > 0 ? '#ff9100' : (aged10sAp > 0 ? '#e040fb' : '#90a4ae');
+                ctx.fillText(`${rawD.iceAsk > 0 ? `🧊+${fmt(rawD.iceAsk)} ` : ''}${aged10sAp > 0 ? `🎭10sP:${fmt(aged10sAp)}(${aSpoofPct}%) ` : ''}${msFlashAp > 0 ? `⚡F:${fmt(msFlashAp)}` : ''}`.trim(), domSpineX + 4, ry + 18);
             }
 
-            ctx.fillStyle = isCurrentRow ? '#ffeb3b' : (mag ? 'rgba(224, 64, 251, 0.22)' : '#161c2b');
-            ctx.fillRect(domPxScaleX, ry, pxScaleW, rH);
-
-            ctx.textAlign = 'center';
-            ctx.font = isCurrentRow ? 'bold 9.5px monospace' : 'bold 9px monospace';
+            ctx.fillStyle = isCurrentRow ? '#ffeb3b' : (mag ? 'rgba(224,64,251,0.22)' : '#161c2b'); ctx.fillRect(domPxScaleX, ry, pxScaleW, rH);
+            ctx.textAlign = 'center'; ctx.font = isCurrentRow ? 'bold 9.5px monospace' : 'bold 9px monospace';
             ctx.fillStyle = isCurrentRow ? '#000' : (p > lastC.close ? '#ff8a80' : '#69f0ae');
             ctx.fillText(p.toFixed(dec), domPxScaleX + pxScaleW * 0.5, ry + 7);
 
-            let subLbl = '';
-            let subCol = isCurrentRow ? '#000' : '#ffd700';
-            if (mag) {
-                subLbl = mag.lbl; subCol = isCurrentRow ? '#000' : '#ffeb3b';
-            } else if (reclaimBidAlive) {
-                subLbl = '🔥SWP-RCLM'; subCol = isCurrentRow ? '#004d40' : '#00e676';
-            } else if (reclaimAskAlive) {
-                subLbl = '🔥SWP-REJ'; subCol = isCurrentRow ? '#b71c1c' : '#ff1744';
-            } else if (bidHeldAlive) {
-                subLbl = '✅BID HELD'; subCol = isCurrentRow ? '#004d40' : '#00e5ff';
-            } else if (askCapAlive) {
-                subLbl = '✅ASK CAP'; subCol = isCurrentRow ? '#b71c1c' : '#ff9100';
-            } else if (absBidAlive) {
-                subLbl = '⏳ABS-BID'; subCol = isCurrentRow ? '#000' : '#ffeb3b';
-            } else if (absAskAlive) {
-                subLbl = '⏳ABS-ASK'; subCol = isCurrentRow ? '#000' : '#ffeb3b';
-            } else if (brkBidAlive) {
-                subLbl = '💔BRK-BID'; subCol = isCurrentRow ? '#880e4f' : '#ff4081';
-            } else if (brkAskAlive) {
-                subLbl = '💔BRK-ASK'; subCol = isCurrentRow ? '#004d40' : '#00e5ff';
-            } else if (Math.abs(row10sPDelta) > 0.1) {
-                subLbl = `🎭10s:${row10sPDelta > 0 ? '+' : ''}${fmt(row10sPDelta)}`; subCol = isCurrentRow ? '#000' : '#ea80fc';
-            } else if (st.buy > st.sell * 2.2 && lastC.close > p) {
-                subLbl = '⚡BUY SWEEP'; subCol = isCurrentRow ? '#004d40' : '#00e676';
-            } else if (st.sell > st.buy * 2.2 && lastC.close < p) {
-                subLbl = '⚡SELL SWEEP'; subCol = isCurrentRow ? '#b71c1c' : '#ff5252';
-            } else if (Math.abs(rowMsDelta) > 0.05) {
-                subLbl = `⚡msΔ:${rowMsDelta > 0 ? '+' : ''}${fmt(rowMsDelta)}`;
-                subCol = isCurrentRow ? '#000' : (rowMsDelta > 0 ? '#00e676' : '#ff5252');
-            }
+            let subLbl = mag ? mag.lbl : (reclaimBidAlive ? '🔥RCLM' : (reclaimAskAlive ? '🔥REJ' : (bidHeldAlive ? '✅BID-H' : (askCapAlive ? '✅ASK-C' : (absBidAlive ? '⏳ABS-B' : (absAskAlive ? '⏳ABS-A' : (brkBidAlive ? '💔BRK-B' : (brkAskAlive ? '💔BRK-A' : ''))))))));
+            if (subLbl) { ctx.font = 'bold 7.5px monospace'; ctx.fillStyle = isCurrentRow ? '#000' : '#ffeb3b'; ctx.fillText(subLbl, domPxScaleX + pxScaleW * 0.5, ry + 18); }
 
-            if (subLbl) {
-                ctx.font = 'bold 7.5px monospace';
-                ctx.fillStyle = subCol;
-                ctx.fillText(subLbl, domPxScaleX + pxScaleW * 0.5, ry + 18);
-            }
-
-            ctx.strokeStyle = '#1b2234';
-            ctx.beginPath(); ctx.moveTo(domX, ry + rH); ctx.lineTo(domX + domW, ry + rH); ctx.stroke();
-
+            ctx.strokeStyle = '#1b2234'; ctx.beginPath(); ctx.moveTo(domX, ry + rH); ctx.lineTo(domX + domW, ry + rH); ctx.stroke();
             ry += rH;
         });
 
-        ctx.strokeStyle = '#00e5ff';
-        ctx.lineWidth = 1.5;
-        ctx.beginPath();
-        ctx.moveTo(domSpineX, headerH); ctx.lineTo(domSpineX, ry);
-        ctx.stroke();
-
-        ctx.strokeStyle = '#2c354d';
-        ctx.lineWidth = 1;
-        ctx.beginPath();
-        ctx.moveTo(domPxScaleX, headerH); ctx.lineTo(domPxScaleX, H);
-        ctx.stroke();
-    } catch (domErr) {
-        console.error("DOM render error:", domErr);
-        if (showDOM && domW > 0) {
-            const domX = chartW + yAxisW;
-            ctx.fillStyle = '#1a0f14';
-            ctx.fillRect(domX, 0, domW, H);
-            ctx.fillStyle = '#ff5252';
-            ctx.font = 'bold 11px monospace';
-            ctx.textAlign = 'left';
-            ctx.fillText('⚠️ DOM ERR: ' + domErr.message, domX + 8, 30);
-        }
-    }
+        ctx.strokeStyle = '#00e5ff'; ctx.lineWidth = 1.5; ctx.beginPath(); ctx.moveTo(domSpineX, headerH); ctx.lineTo(domSpineX, ry); ctx.stroke();
+        ctx.strokeStyle = '#2c354d'; ctx.lineWidth = 1; ctx.beginPath(); ctx.moveTo(domPxScaleX, headerH); ctx.lineTo(domPxScaleX, H); ctx.stroke();
+    } catch (domErr) { console.error("DOM render error:", domErr); }
 }
 
-// SMART BANDWIDTH-SAVER POLLING: Auto-pauses when browser tab is minimized!
-setInterval(() => {
-    if (!document.hidden) fetchData();
-}, 3200);
-setInterval(() => {
-    if (!document.hidden) fetchSmtPeer();
-}, 15000);
-document.addEventListener('visibilitychange', () => {
-    if (!document.hidden) {
-        fetchData();
-        fetchPaperStatus();
-    }
-});
-fetchData();
+setInterval(() => { if (!document.hidden) fetchData(); }, 2500);
+setInterval(() => { if (!document.hidden) fetchSmtPeer(); }, 15000);
+document.addEventListener('visibilitychange', () => { if (!document.hidden) fetchData(true); });
+fetchData(true);
 fetchSmtPeer();
 requestAnimationFrame(drawLoop);
 </script>
 </body>
 </html>"""
 
-
 @app.route("/hello")
 def hello():
-    return "SA Footprint Engine OK"
+    return "SA Footprint Engine V6 OK"
 
 
 @app.route("/api/test")
 def api_test():
-    return jsonify({"status": "ok", "message": "API working", "version": "V5"})
+    return jsonify({"status": "ok", "message": "API working", "version": "V6"})
 
 
 @app.route("/api/db-test")
@@ -5025,8 +3230,7 @@ def db_test():
     try:
         with create_client_sync(TURSO_DATABASE_URL, auth_token=TURSO_AUTH_TOKEN) as client:
             result = client.execute("SELECT COUNT(*) AS count FROM candles")
-            count = result.rows[0][0]
-            return jsonify({"ok": True, "turso": "connected", "candles": count})
+            return jsonify({"ok": True, "turso": "connected", "candles": result.rows[0][0]})
     except Exception as e:
         return jsonify({"ok": False, "error": str(e)}), 500
 
@@ -5034,19 +3238,11 @@ def db_test():
 @app.route("/api/status")
 def api_status():
     with lock:
-        symbol_status = {
-            s: {
-                "last_trade_time": last_trade[s]["time"],
-                "price": last_trade[s]["price"],
-                "quantity": last_trade[s]["quantity"],
-            }
-            for s in SYMBOLS
-        }
         return jsonify({
             "status": "ok",
-            "version": "V5",
+            "version": "V6",
             "rolling_hours": 48,
-            "symbols": symbol_status,
+            "symbols": {s: dict(last_trade[s]) for s in SYMBOLS},
             "timeframes": list(TIMEFRAMES.keys()),
             "price_steps": PRICE_STEP,
             "collector": dict(collector_state),
@@ -5069,10 +3265,8 @@ def api_status():
         })
 
 
-client_oi_cache = {
-    sym: {"oi": 0.0, "oi_delta": 0.0, "updated_ms": 0}
-    for sym in SYMBOLS
-}
+client_oi_cache = {sym: {"oi": 0.0, "oi_delta": 0.0, "updated_ms": 0} for sym in SYMBOLS}
+
 
 def _calc_htf_snapshot(symbol, tf_k):
     hist = list(candles[symbol].get(tf_k, []))[-5:]
@@ -5081,45 +3275,28 @@ def _calc_htf_snapshot(symbol, tf_k):
         c_fin = finalize_candle(curr)
         if not hist or c_fin["start"] != hist[-1]["start"]:
             hist.append(c_fin)
-    if len(hist) == 0:
+    if not hist:
         return {"tf": tf_k, "dir": "NEU", "score": 0, "poc": None, "delta": 0}
 
     last_h = hist[-1]
     prev_h = hist[-2] if len(hist) >= 2 else last_h
-    l_cls = float(last_h.get("close", 0.0))
-    l_opn = float(last_h.get("open", 0.0))
+    l_cls, l_opn = float(last_h.get("close", 0.0)), float(last_h.get("open", 0.0))
     l_poc = float(last_h["poc"]) if last_h.get("poc") is not None else (float(last_h["high"]) + float(last_h["low"])) * 0.5
     p_poc = float(prev_h["poc"]) if prev_h.get("poc") is not None else (float(prev_h["high"]) + float(prev_h["low"])) * 0.5
     l_delta = float(last_h.get("delta", 0.0))
     sum_delta = sum(float(x.get("delta", 0.0)) for x in hist[-3:])
 
     sc = 0
-    if l_cls > l_poc:
-        sc += 18
-    elif l_cls < l_poc:
-        sc -= 18
+    sc += 18 if l_cls > l_poc else (-18 if l_cls < l_poc else 0)
     if len(hist) >= 2:
-        if l_poc > p_poc:
-            sc += 14
-        elif l_poc < p_poc:
-            sc -= 14
-    if l_cls > l_opn:
-        sc += 10
-    elif l_cls < l_opn:
-        sc -= 10
-    if l_delta > 0:
-        sc += 8
-    elif l_delta < 0:
-        sc -= 8
-    if sum_delta > 0:
-        sc += 8
-    elif sum_delta < 0:
-        sc -= 8
+        sc += 14 if l_poc > p_poc else (-14 if l_poc < p_poc else 0)
+    sc += 10 if l_cls > l_opn else (-10 if l_cls < l_opn else 0)
+    sc += 8 if l_delta > 0 else (-8 if l_delta < 0 else 0)
+    sc += 8 if sum_delta > 0 else (-8 if sum_delta < 0 else 0)
 
-    d_str = "BULL" if sc >= 12 else ("BEAR" if sc <= -12 else "NEU")
     return {
         "tf": tf_k,
-        "dir": d_str,
+        "dir": "BULL" if sc >= 12 else ("BEAR" if sc <= -12 else "NEU"),
         "score": sc,
         "poc": round(l_poc, 6),
         "delta": round(l_delta, 2),
@@ -5162,26 +3339,8 @@ def api_candles():
 
         h1_s = _calc_htf_snapshot(symbol, htf1_k)
         h2_s = _calc_htf_snapshot(symbol, htf2_k)
-        # If higher TF (h2) is flat/empty after boot, rely on h1 instead of diluting to NEU
-        if h2_s["dir"] == "NEU" and h1_s["dir"] != "NEU":
-            htf_comb = int(h1_s["score"])
-        else:
-            htf_comb = int(round(h1_s["score"] * 0.65 + h2_s["score"] * 0.35))
-
-        if htf_comb >= 12 and h1_s["dir"] != "BEAR":
-            htf_bias = "BULL"
-        elif htf_comb <= -12 and h1_s["dir"] != "BULL":
-            htf_bias = "BEAR"
-        else:
-            htf_bias = "NEU"
-
-        htf_flow = {
-            "bias": htf_bias,
-            "score": htf_comb,
-            "htf1": h1_s,
-            "htf2": h2_s,
-            "label": f"{htf1_k.upper()}:{h1_s['dir']} | {htf2_k.upper()}:{h2_s['dir']}",
-        }
+        htf_comb = int(h1_s["score"]) if (h2_s["dir"] == "NEU" and h1_s["dir"] != "NEU") else int(round(h1_s["score"] * 0.65 + h2_s["score"] * 0.35))
+        htf_bias = "BULL" if (htf_comb >= 12 and h1_s["dir"] != "BEAR") else ("BEAR" if (htf_comb <= -12 and h1_s["dir"] != "BULL") else "NEU")
 
         return jsonify({
             "status": "ok",
@@ -5189,13 +3348,14 @@ def api_candles():
             "timeframe": timeframe,
             "count": len(finished),
             "candles": finished,
-            "day_levels": {
-                "cdh": cdh,
-                "cdl": cdl,
-                "pdh": pdh,
-                "pdl": pdl,
+            "day_levels": {"cdh": cdh, "cdl": cdl, "pdh": pdh, "pdl": pdl},
+            "htf_flow": {
+                "bias": htf_bias,
+                "score": htf_comb,
+                "htf1": h1_s,
+                "htf2": h2_s,
+                "label": f"{htf1_k.upper()}:{h1_s['dir']} | {htf2_k.upper()}:{h2_s['dir']}",
             },
-            "htf_flow": htf_flow,
         })
 
 
@@ -5216,13 +3376,7 @@ def api_footprint():
                 return jsonify({"status": "ok", "symbol": symbol, "timeframe": timeframe, "candle": c})
         current = current_candles[symbol][timeframe]
         if current is not None and current["start"] == start:
-            return jsonify({
-                "status": "ok",
-                "symbol": symbol,
-                "timeframe": timeframe,
-                "candle": finalize_candle(current),
-            })
-
+            return jsonify({"status": "ok", "symbol": symbol, "timeframe": timeframe, "candle": finalize_candle(current)})
     return jsonify({"status": "error", "message": "Candle not found"}), 404
 
 
@@ -5232,17 +3386,13 @@ def api_snapshot():
     timeframe = request.args.get("timeframe", "1m").lower()
     if symbol not in SYMBOLS or timeframe not in TIMEFRAMES:
         return jsonify({"status": "error", "message": "Invalid parameters"}), 400
-
     with lock:
         current = current_candles[symbol][timeframe]
-        return jsonify({
-            "status": "ok",
-            "symbol": symbol,
-            "timeframe": timeframe,
-            "current_candle": finalize_candle(current) if current else None,
-        })
+        return jsonify({"status": "ok", "symbol": symbol, "timeframe": timeframe, "current_candle": finalize_candle(current) if current else None})
+
 
 _oi_proxy_cache = {}
+
 
 @app.route("/api/oi")
 def api_oi():
@@ -5257,12 +3407,9 @@ def api_oi():
 
     coin = symbol.replace("USDT", "")
 
-    # 1. OKX Perpetual (Fast & works on US Render servers)
+    # 1. OKX Perpetual
     try:
-        r = requests.get(
-            f"https://www.okx.com/api/v5/public/open-interest?instType=SWAP&instId={coin}-USDT-SWAP",
-            timeout=3.5,
-        )
+        r = requests.get(f"https://www.okx.com/api/v5/public/open-interest?instType=SWAP&instId={coin}-USDT-SWAP", timeout=3.5)
         if r.status_code == 200:
             arr = r.json().get("data") or []
             if arr and arr[0].get("oiCcy"):
@@ -5274,10 +3421,7 @@ def api_oi():
 
     # 2. Bitget Futures Fallback
     try:
-        r2 = requests.get(
-            f"https://api.bitget.com/api/v2/mix/market/open-interest?symbol={symbol}&productType=USDT-FUTURES",
-            timeout=3.5,
-        )
+        r2 = requests.get(f"https://api.bitget.com/api/v2/mix/market/open-interest?symbol={symbol}&productType=USDT-FUTURES", timeout=3.5)
         if r2.status_code == 200:
             lst = r2.json().get("data", {}).get("openInterestList") or []
             if lst and lst[0].get("size"):
@@ -5287,25 +3431,18 @@ def api_oi():
     except Exception:
         pass
 
-    # 3. Hyperliquid Fallback (Zero Geo-Block on US Render)
+    # 3. Hyperliquid Fallback
     try:
-        r3 = requests.post(
-            "https://api.hyperliquid.xyz/info",
-            json={"type": "metaAndAssetCtxs"},
-            timeout=3.5,
-        )
+        r3 = requests.post("https://api.hyperliquid.xyz/info", json={"type": "metaAndAssetCtxs"}, timeout=3.5)
         if r3.status_code == 200:
             res = r3.json()
             if isinstance(res, list) and len(res) >= 2:
-                universe = res[0].get("universe", [])
-                ctxs = res[1]
+                universe, ctxs = res[0].get("universe", []), res[1]
                 for idx, u in enumerate(universe):
-                    if u.get("name") == coin and idx < len(ctxs):
-                        oi_val = ctxs[idx].get("openInterest")
-                        if oi_val:
-                            out = {"symbol": symbol, "openInterest": str(oi_val), "src": "hyperliquid"}
-                            _oi_proxy_cache[symbol] = {"ts": now_t, "data": out}
-                            return jsonify(out)
+                    if u.get("name") == coin and idx < len(ctxs) and ctxs[idx].get("openInterest"):
+                        out = {"symbol": symbol, "openInterest": str(ctxs[idx]["openInterest"]), "src": "hyperliquid"}
+                        _oi_proxy_cache[symbol] = {"ts": now_t, "data": out}
+                        return jsonify(out)
     except Exception:
         pass
 
@@ -5322,15 +3459,10 @@ def api_orderbook():
     except ValueError:
         limit = 500
 
-    c_oi = request.args.get("c_oi")
-    c_oid = request.args.get("c_oid")
+    c_oi, c_oid = request.args.get("c_oi"), request.args.get("c_oid")
     if c_oi is not None:
         try:
-            client_oi_cache[symbol] = {
-                "oi": float(c_oi),
-                "oi_delta": float(c_oid or 0.0),
-                "updated_ms": now_ms(),
-            }
+            client_oi_cache[symbol] = {"oi": float(c_oi), "oi_delta": float(c_oid or 0.0), "updated_ms": now_ms()}
         except Exception:
             pass
 
@@ -5348,6 +3480,7 @@ def api_orderbook():
 
         ms_snap = dict(ms_engine_state.get(symbol, {}))
         ms_snap.pop("ticks", None)
+        cut_3m = now_ms() - 180000
 
         return jsonify({
             "status": "ok",
@@ -5365,164 +3498,46 @@ def api_orderbook():
             "asks": [{"price": float(p), "quantity": q} for p, q in asks],
             "dom_raw": raw_list,
             "ms_telemetry": ms_snap,
+            "spot_perp": {
+                "spot_cvd_5m": spot_flow[symbol]["cvd_5m"],
+                "perp_cvd_5m": perp_flow[symbol]["cvd_5m"],
+            },
+            "liq_3m": {
+                "long_usd": round(sum(x["usd"] for x in liq_feed[symbol] if x["ts"] >= cut_3m and x["type"] == "LONG"), 1),
+                "short_usd": round(sum(x["usd"] for x in liq_feed[symbol] if x["ts"] >= cut_3m and x["type"] == "SHORT"), 1),
+            },
             "client_oi": client_oi_cache.get(symbol),
         })
 
 
-@app.route("/api/liquidity-debug")
-def liquidity_debug():
-    symbol = request.args.get("symbol", "BTCUSDT").upper()
-    if symbol not in orderbook:
-        return jsonify({"error": "invalid_symbol", "symbol": symbol}), 400
-
-    with lock:
-        finalize_liquidity_records(symbol)
-        state = orderbook[symbol]
-        history = [r for r in state["liquidity_history"] if isinstance(r, dict)]
-
-        finalized = [r for r in history if r.get("finalized") is True]
-        executed = [r for r in finalized if float(r.get("executed_qty") or 0) > 0]
-        pulled = [r for r in finalized if float(r.get("pulled_qty") or 0) > 0]
-        reductions = [r for r in history if float(r.get("reduced_qty") or 0) > 0]
-
-        def short_record(r):
-            return {
-                "time": r.get("time"),
-                "price": r.get("price"),
-                "side": r.get("side"),
-                "reduced_qty": r.get("reduced_qty"),
-                "executed_qty": r.get("executed_qty"),
-                "aged_consumed_qty": r.get("aged_consumed_qty"),
-                "aged_executed_qty": r.get("aged_executed_qty"),
-                "aged_unmatched_qty": r.get("aged_unmatched_qty"),
-                "pulled_qty": r.get("pulled_qty"),
-                "status": r.get("status"),
-                "finalized": r.get("finalized"),
-            }
-
-        return jsonify({
-            "symbol": symbol,
-            "orderbook": {
-                "initialized": state.get("initialized"),
-                "synchronized": state.get("initialized"),
-                "resyncing": state.get("resyncing"),
-                "sequence_errors": state.get("sequence_errors", 0),
-                "bid_levels": len(state.get("bids", {})),
-                "ask_levels": len(state.get("asks", {})),
-            },
-            "summary": {
-                "history_records": len(history),
-                "finalized_records": len(finalized),
-                "reduction_records": len(reductions),
-                "finalized_with_execution": len(executed),
-                "finalized_with_pull": len(pulled),
-            },
-            "execution_examples": [short_record(r) for r in executed[-3:]],
-            "recent_reductions": [short_record(r) for r in reductions[-3:]],
-        })
-
-
-@app.route("/api/scan")
-def api_scan():
-    symbol = request.args.get("symbol", "BTCUSDT").upper()
-    if symbol not in SYMBOLS:
-        return jsonify({"status": "error", "message": "Invalid symbol"}), 400
-
-    step = PRICE_STEP.get(symbol, 1.0)
-    bid_clusters = defaultdict(float)
-    ask_clusters = defaultdict(float)
-
-    with lock:
-        for p, q in orderbook[symbol]["bids"].items():
-            bid_clusters[round_price_to_step(float(p), step)] += q
-        for p, q in orderbook[symbol]["asks"].items():
-            ask_clusters[round_price_to_step(float(p), step)] += q
-
-        current_candle = current_candles[symbol]["1m"]
-        footprint_data = current_candle["footprint"] if current_candle else {}
-
-    HEAVY_ORDER = 5.0
-    MIN_EXECUTION = 1.0
-
-    bids_out = []
-    for p, q in sorted(bid_clusters.items(), reverse=True)[:20]:
-        executed = footprint_data.get(str(p), {}).get("volume", 0.0)
-        delta = footprint_data.get(str(p), {}).get("delta", 0.0)
-        prev_q = previous_cluster_state[symbol]["bids"].get(p, 0.0)
-
-        status = "NORMAL"
-        if prev_q >= HEAVY_ORDER and q < (prev_q * 0.2) and executed < MIN_EXECUTION:
-            status = "LIQUIDITY PULLED (TRAP)"
-        elif executed >= HEAVY_ORDER:
-            status = "ABSORPTION"
-
-        bids_out.append({
-            "price_zone": p,
-            "resting_liquidity": round(q, 3),
-            "executed_volume": round(executed, 3),
-            "delta": round(delta, 3),
-            "status": status,
-        })
-        previous_cluster_state[symbol]["bids"][p] = q
-
-    asks_out = []
-    for p, q in sorted(ask_clusters.items())[:20]:
-        executed = footprint_data.get(str(p), {}).get("volume", 0.0)
-        delta = footprint_data.get(str(p), {}).get("delta", 0.0)
-        prev_q = previous_cluster_state[symbol]["asks"].get(p, 0.0)
-
-        status = "NORMAL"
-        if prev_q >= HEAVY_ORDER and q < (prev_q * 0.2) and executed < MIN_EXECUTION:
-            status = "LIQUIDITY PULLED (TRAP)"
-        elif executed >= HEAVY_ORDER:
-            status = "ABSORPTION"
-
-        asks_out.append({
-            "price_zone": p,
-            "resting_liquidity": round(q, 3),
-            "executed_volume": round(executed, 3),
-            "delta": round(delta, 3),
-            "status": status,
-        })
-        previous_cluster_state[symbol]["asks"][p] = q
-
-    return jsonify({
-        "status": "ok",
-        "symbol": symbol,
-        "cluster_size": step,
-        "bids_zone": bids_out,
-        "asks_zone": asks_out,
-    })
-
+# ============================================================
+# PURE GEMINI AI MENTOR + FOREXFACTORY (IST) + LIVE RSS NEWS
+# ============================================================
 
 _news_cache = {"time": 0, "data": [], "events": []}
+_gemini_models_cache = {"time": 0, "models": []}
+
 
 def fetch_live_crypto_news(symbol="BTCUSDT"):
-    """100% Free Live News (CoinDesk/CoinTelegraph/Decrypt RSS) + Upcoming USD High-Impact Events (ForexFactory JSON)."""
     import xml.etree.ElementTree as ET
-    from datetime import datetime, timezone, timedelta
+    from datetime import datetime, timedelta, timezone
 
     now = time.time()
     if now - _news_cache["time"] < 60 and (_news_cache["data"] or _news_cache["events"]):
         return _news_cache["data"], _news_cache["events"]
 
-    headlines = []
-    upcoming_events = []
+    headlines, upcoming_events = [], []
     headers = {"User-Agent": "Mozilla/5.0"}
 
-    # 1. Free Live Macro Calendar (ForexFactory JSON — Exact IST Time for CPI/FOMC/Fed/NFP)
     try:
         ff = requests.get("https://nfs.faireconomy.media/ff_calendar_thisweek.json", headers=headers, timeout=3.5)
         if ff.status_code == 200:
             ist_tz = timezone(timedelta(hours=5, minutes=30))
             now_dt = datetime.now(timezone.utc)
             for ev in ff.json():
-                if ev.get("country") == "USD" and ev.get("impact") in ("High", "Medium"):
-                    d_str = ev.get("date", "")
-                    if not d_str:
-                        continue
+                if ev.get("country") == "USD" and ev.get("impact") in ("High", "Medium") and ev.get("date"):
                     try:
-                        ev_dt = datetime.fromisoformat(d_str.replace("Z", "+00:00"))
+                        ev_dt = datetime.fromisoformat(ev["date"].replace("Z", "+00:00"))
                         diff_hrs = (ev_dt - now_dt).total_seconds() / 3600.0
                         if -2.0 <= diff_hrs <= 24.0:
                             ist_str = ev_dt.astimezone(ist_tz).strftime("%d %b %I:%M %p IST")
@@ -5534,13 +3549,11 @@ def fetch_live_crypto_news(symbol="BTCUSDT"):
     except Exception:
         pass
 
-    # 2. Live Crypto RSS Feeds (CoinDesk + CoinTelegraph + Decrypt)
-    rss_feeds = [
+    for src_name, rss_url in (
         ("CoinDesk", "https://www.coindesk.com/arc/outboundfeeds/rss/"),
         ("CoinTelegraph", "https://cointelegraph.com/rss"),
         ("Decrypt", "https://decrypt.co/feed"),
-    ]
-    for src_name, rss_url in rss_feeds:
+    ):
         try:
             r = requests.get(rss_url, headers=headers, timeout=3.0)
             if r.status_code == 200 and r.text:
@@ -5553,7 +3566,6 @@ def fetch_live_crypto_news(symbol="BTCUSDT"):
         except Exception:
             pass
 
-    # 3. Fear & Greed Index
     try:
         fng_r = requests.get("https://api.alternative.me/fng/?limit=1", timeout=2.5)
         if fng_r.status_code == 200:
@@ -5563,17 +3575,13 @@ def fetch_live_crypto_news(symbol="BTCUSDT"):
         pass
 
     if headlines or upcoming_events:
-        _news_cache["time"] = now
-        _news_cache["data"] = headlines
-        _news_cache["events"] = upcoming_events
+        _news_cache.update({"time": now, "data": headlines, "events": upcoming_events})
 
     return (
         headlines or ["No major breaking crypto headline right now."],
         upcoming_events or ["Agle 24 ghante me koi High/Medium USD macro event scheduled nahi hai."],
     )
 
-
-_gemini_models_cache = {"time": 0, "models": []}
 
 @app.route("/api/ai-mentor", methods=["POST"])
 def api_ai_mentor():
@@ -5599,6 +3607,8 @@ def api_ai_mentor():
     pillars = engine_data.get("pillars", {})
     htf = engine_data.get("htf_context", {})
     targets = engine_data.get("targets", {})
+    sp_5m = engine_data.get("spot_perp_5m", {})
+    liq_3m = engine_data.get("liq_3m_usd", {})
     recent_8 = engine_data.get("recent_8_candles", [])
 
     candle_lines = "\n".join(
@@ -5618,22 +3628,19 @@ def api_ai_mentor():
 BHASHA NIYAM: 100% saaf desi HINGLISH (Roman Hindi) me jawab de.
 CURRENT TIME: {now_ist}
 
-4-PILLAR UNIFIED ORDERFLOW + LIVE/UPCOMING NEWS RULES:
+RULES:
 1. Screen par jo `unified_state` hai wahi orderflow ka sach hai — apna alag signal mat bana!
-2. Agar `bull_trap_fake_pump` TRUE hai, toh saaf warn kar: "⚠️ BULL TRAP / FAKE PUMP — LONG MAT LE".
-3. Agar `short_trap_fake_dump` TRUE hai, toh saaf warn kar: "⚠️ SHORT TRAP / FAKE DUMP — SHORT MAT LE".
-4. UPCOMING NEWS RULE: Niche diye `UPCOMING USD EVENTS` ko check kar. Agar agle 1–3 ghante me koi 🔴HIGH event hai, toh trade decision me saaf warn kar (volatility/stop-hunt risk). Agar koi event nahi hai toh seedha bol: "Koi bada macro event near nahi hai — pure orderflow trade kar."
+2. Agar `bull_trap_fake_pump` ya `spot_bull_trap` TRUE hai -> saaf warn kar: "⚠️ BULL TRAP / FAKE PUMP — LONG MAT LE".
+3. Agar `short_trap_fake_dump` ya `spot_short_trap` TRUE hai -> saaf warn kar: "⚠️ SHORT TRAP / FAKE DUMP — SHORT MAT LE".
+4. UPCOMING NEWS RULE: Agar agle 1-3 ghante me koi 🔴HIGH USD event hai toh trade decision me saaf warn kar.
 
-LIVE 4-PILLAR ENGINE DATA ({symbol} | {timeframe} | Live Px: {engine_data.get('live_price')}):
-- Unified Verdict: {u_state} -> {u_verdict} (Smooth Score: {u_score})
+LIVE V6 ENGINE DATA ({symbol} | {timeframe} | Live Px: {engine_data.get('live_price')}):
+- Unified Verdict: {u_state} -> {u_verdict} (Score: {u_score})
 - Locked Trend & Origin SL: {json.dumps(lt)}
 - Fake Move Alerts: {json.dumps(fakes)}
-- Pillar 1 (Value/POC/VA): {json.dumps(pillars.get('p1_value_trend', {}))}
-- Pillar 2 (Fuel OI/CVD): {json.dumps(pillars.get('p2_fuel_oi_cvd', {}))}
-- Pillar 3 (Intent DOM/10sP): {json.dumps(pillars.get('p3_live_intent', {}))}
-- Pillar 4 (Turn/Exit Walls): {json.dumps(pillars.get('p4_turn_walls', {}))}
-- HTF Context: {json.dumps(htf)} | Swing SMT: {engine_data.get('swing_smt')}
-- Targets & Ref Levels: {json.dumps(targets)}
+- Spot vs Perp (5m CVD): {json.dumps(sp_5m)} | Liquidations (3m USD): {json.dumps(liq_3m)}
+- Pillars: {json.dumps(pillars)}
+- HTF Context: {json.dumps(htf)} | Swing SMT: {engine_data.get('swing_smt')} | Targets: {json.dumps(targets)}
 
 LAST 8 CANDLES:
 {candle_lines}
@@ -5645,27 +3652,20 @@ LIVE CRYPTO NEWS:
 {news_block}"""
 
         if is_quick_long:
-            task = "Trader LONG dekh raha hai. 4 chhote Hinglish points me audit de: (1) Verdict: 🟢 LONG CONFIRMED / ⚠️ BULL TRAP (MAT LE) / ⚖️ WAIT, (2) 4 Pillars kya bol rahe hain?, (3) Live News & Upcoming USD Events ka impact (IST time), (4) Exact Origin SL aur Magnet TP."
+            task = "Trader LONG dekh raha hai. 4 chhote Hinglish points me audit de: (1) Verdict: 🟢 LONG CONFIRMED / ⚠️ BULL TRAP / ⚖️ WAIT, (2) 4 Pillars + Spot/Perp + Liq kya bol rahe hain?, (3) Live News & Upcoming USD Events (IST time), (4) Exact Origin SL aur Magnet TP."
         elif is_quick_short:
-            task = "Trader SHORT dekh raha hai. 4 chhote Hinglish points me audit de: (1) Verdict: 🔴 SHORT CONFIRMED / ⚠️ SHORT TRAP (MAT LE) / ⚖️ WAIT, (2) 4 Pillars kya bol rahe hain?, (3) Live News & Upcoming USD Events ka impact (IST time), (4) Exact Origin SL aur Magnet TP."
+            task = "Trader SHORT dekh raha hai. 4 chhote Hinglish points me audit de: (1) Verdict: 🔴 SHORT CONFIRMED / ⚠️ SHORT TRAP / ⚖️ WAIT, (2) 4 Pillars + Spot/Perp + Liq kya bol rahe hain?, (3) Live News & Upcoming USD Events (IST time), (4) Exact Origin SL aur Magnet TP."
         else:
-            task = "4 chhote, solid Hinglish points me poora audit de: (1) Final Verdict (Real Trend, Fake Trap ya Balance/Wait?), (2) Pillar-by-Pillar solid reason, (3) Live News + Upcoming USD Macro Events (IST time ke sath volatility risk), (4) Exact Action Plan (Entry, Origin SL, Magnet TP)."
+            task = "4 chhote, solid Hinglish points me poora audit de: (1) Final Verdict (Real Trend, Fake Trap ya Balance/Wait?), (2) Pillars + Spot/Perp + Liquidations reason, (3) Live News + Upcoming USD Events (IST time), (4) Exact Action Plan (Entry, Origin SL, Magnet TP)."
 
-        prompt = f"""Tu ek sharp Institutional 4-Pillar Orderflow + Macro News Auditor hai.
-{context_block}
-
-TASK:
-{task}"""
+        prompt = f"Tu ek sharp Institutional V6 Orderflow + Macro News Auditor hai.\n{context_block}\n\nTASK:\n{task}"
     else:
         prompt = f"""Tu ek sharp, practical Crypto Trader & Market Analyst hai.
 CURRENT TIME: {now_ist}
-NIYAM:
-- 100% saaf desi Hinglish (Roman Hindi) me seedha user ke sawal ka jawab de.
-- Koi zabardasti ka 4-pillar template, headings ya faltu lecture mat thop — jo pucha gaya hai, seedha wahi exact bata.
-- News ya upcoming events puche jayein toh niche diye LIVE CRYPTO NEWS aur UPCOMING USD MACRO EVENTS (IST) se exact data bata.
+- 100% saaf desi Hinglish me seedha user ke sawal ka jawab de (koi zabardasti ka template ya lecture mat thop).
+- News/events puche jayein toh niche diye LIVE CRYPTO NEWS aur UPCOMING USD MACRO EVENTS (IST) se exact bata.
 
-USER KA SAWAL:
-"{question}"
+USER KA SAWAL: "{question}"
 
 UPCOMING USD MACRO EVENTS (IST):
 {events_block}
@@ -5673,79 +3673,37 @@ UPCOMING USD MACRO EVENTS (IST):
 LIVE CRYPTO NEWS:
 {news_block}
 
-LIVE ENGINE SNAPSHOT ({symbol} | {timeframe} | Price: {engine_data.get('live_price')}):
+LIVE V6 ENGINE SNAPSHOT ({symbol} | {timeframe} | Price: {engine_data.get('live_price')}):
 - State: {u_state} ({u_verdict}) | Score: {u_score}
-- Locked Trend: {json.dumps(lt)} | Traps: {json.dumps(fakes)}
-- Pillars: {json.dumps(pillars)}
-- HTF: {json.dumps(htf)} | SMT: {engine_data.get('swing_smt')} | Targets: {json.dumps(targets)}"""
+- Spot/Perp 5m: {json.dumps(sp_5m)} | Liq 3m: {json.dumps(liq_3m)} | Traps: {json.dumps(fakes)}
+- Pillars: {json.dumps(pillars)} | HTF: {json.dumps(htf)} | SMT: {engine_data.get('swing_smt')}"""
 
     try:
         g_headers = {"x-goog-api-key": gemini_key, "Content-Type": "application/json"}
         now_t = time.time()
-
         if now_t - _gemini_models_cache["time"] < 600 and _gemini_models_cache["models"]:
             available_models = _gemini_models_cache["models"]
         else:
-            available_models = []
-            try:
-                list_resp = requests.get("https://generativelanguage.googleapis.com/v1beta/models", headers=g_headers, timeout=6)
-                if list_resp.status_code == 200:
-                    banned = ("tts", "image", "audio", "veo", "embedding", "gemma", "robotics", "computer-use", "aqa", "omni", "live", "thinking")
-                    for m in list_resp.json().get("models", []):
-                        name = m.get("name", "")
-                        nl = name.lower()
-                        methods = m.get("supportedGenerationMethods", [])
-                        if "generateContent" in methods and "flash" in nl and not any(b in nl for b in banned):
-                            available_models.append(name)
+            available_models = [
+                "models/gemini-2.5-flash-lite",
+                "models/gemini-2.0-flash",
+                "models/gemini-2.0-flash-lite",
+                "models/gemini-2.5-flash",
+                "models/gemini-flash-latest",
+            ]
+            _gemini_models_cache.update({"time": now_t, "models": available_models})
 
-                    def model_rank(x):
-                        xl = x.lower()
-                        if "gemini-2.5-flash-lite" in xl and "preview" not in xl:
-                            return 0
-                        if "gemini-2.0-flash" in xl and "lite" not in xl and "exp" not in xl:
-                            return 1
-                        if "gemini-2.0-flash-lite" in xl:
-                            return 2
-                        if "gemini-2.5-flash" in xl and "preview" not in xl:
-                            return 3
-                        if "flash-latest" in xl or "flash-lite-latest" in xl:
-                            return 4
-                        return 5
-
-                    available_models.sort(key=model_rank)
-            except Exception:
-                pass
-
-            if not available_models:
-                available_models = [
-                    "models/gemini-2.5-flash-lite",
-                    "models/gemini-2.0-flash",
-                    "models/gemini-2.0-flash-lite",
-                    "models/gemini-2.5-flash",
-                    "models/gemini-flash-latest",
-                ]
-            _gemini_models_cache["time"] = now_t
-            _gemini_models_cache["models"] = available_models
-
-        reply_text = None
-        used_model = ""
-        last_err = "Unknown error"
-
-        for model_path in available_models[:5]:
-            url = f"https://generativelanguage.googleapis.com/v1beta/{model_path}:generateContent"
+        reply_text, used_model, last_err = None, "", "Unknown error"
+        for model_path in available_models:
             try:
                 resp = requests.post(
-                    url,
+                    f"https://generativelanguage.googleapis.com/v1beta/{model_path}:generateContent",
                     headers=g_headers,
-                    json={
-                        "contents": [{"parts": [{"text": prompt}]}],
-                        "generationConfig": {"temperature": 0.2 if not is_quick_btn else 0.1}
-                    },
-                    timeout=(5.0, 20.0)
+                    json={"contents": [{"parts": [{"text": prompt}]}], "generationConfig": {"temperature": 0.2 if not is_quick_btn else 0.1}},
+                    timeout=(5.0, 20.0),
                 )
                 if resp.status_code == 200:
-                    rjson = resp.json()
-                    cands = rjson.get("candidates") or []
+                    cands = resp.json().get("candidates") or []
                     if cands:
                         parts = cands[0].get("content", {}).get("parts") or []
                         txt_parts = [p["text"] for p in parts if isinstance(p, dict) and "text" in p]
@@ -5755,15 +3713,9 @@ LIVE ENGINE SNAPSHOT ({symbol} | {timeframe} | Price: {engine_data.get('live_pri
                             break
                     last_err = f"{model_path}: Empty candidates"
                 else:
-                    err_msg = ""
-                    try:
-                        err_msg = resp.json().get("error", {}).get("message", "")[:120]
-                    except Exception:
-                        err_msg = resp.text[:120]
-                    last_err = f"{model_path} -> HTTP {resp.status_code}: {err_msg}"
+                    last_err = f"{model_path} -> HTTP {resp.status_code}"
             except Exception as ex:
                 last_err = f"{model_path} -> {str(ex)[:100]}"
-                continue
 
         if not reply_text:
             _gemini_models_cache["time"] = 0
@@ -5772,12 +3724,11 @@ LIVE ENGINE SNAPSHOT ({symbol} | {timeframe} | Price: {engine_data.get('live_pri
         if is_quick_btn:
             ev_header = "📅 === UPCOMING USD EVENTS (IST) ===\n" + "\n".join(f"• {e}" for e in upcoming_events[:3])
             news_header = "📰 === LIVE CRYPTO NEWS ===\n" + "\n".join(f"• {h}" for h in live_news[:3])
-            final_output = f"{ev_header}\n\n{news_header}\n\n" + "="*55 + f"\n\n🏛️ === 4-PILLAR ORDERFLOW AUDITOR ({used_model}) ===\n{reply_text}"
+            final_output = f"{ev_header}\n\n{news_header}\n\n" + "=" * 55 + f"\n\n🏛️ === V6 ORDERFLOW AUDITOR ({used_model}) ===\n{reply_text}"
         else:
             final_output = f"🤖 ({used_model})\n\n{reply_text}"
 
         return jsonify({"status": "ok", "reply": final_output})
-
     except Exception as e:
         return jsonify({"status": "error", "message": str(e)}), 500
 
@@ -5786,1003 +3737,13 @@ LIVE ENGINE SNAPSHOT ({symbol} | {timeframe} | Price: {engine_data.get('live_pri
 def compress_response(response):
     if response.status_code != 200 or len(response.get_data()) < 500:
         return response
-    accept_encoding = request.headers.get('Accept-Encoding', '')
-    if 'gzip' not in accept_encoding.lower():
+    if "gzip" not in request.headers.get("Accept-Encoding", "").lower():
         return response
     response.direct_passthrough = False
     response.set_data(gzip.compress(response.get_data(), compresslevel=5))
-    response.headers['Content-Encoding'] = 'gzip'
-    response.headers['Content-Length'] = len(response.get_data())
+    response.headers["Content-Encoding"] = "gzip"
+    response.headers["Content-Length"] = len(response.get_data())
     return response
-
-# ============================================================
-# START 24/7 SERVER-SIDE $10 DEMO PAPER BOT (IRON-ANCHOR V5)
-# ============================================================
-
-paper_bot_lock = threading.Lock()
-paper_bot_thread = None
-_last_self_ping = 0
-
-def _default_paper_state():
-    return {
-        "enabled": False,
-        "symbol": "BTCUSDT",
-        "tf": "5m",
-        "leverage": 10,
-        "scalp": {"balance": 10.0, "wins": 0, "losses": 0, "be_count": 0, "active": None, "history": [], "last_close": 0},
-        "intraday": {"balance": 10.0, "wins": 0, "losses": 0, "be_count": 0, "active": None, "history": [], "last_close": 0},
-    }
-
-paper_bot_state = _default_paper_state()
-
-def _load_paper_state_from_turso():
-    global paper_bot_state
-    if not TURSO_DATABASE_URL or not TURSO_AUTH_TOKEN:
-        return
-    try:
-        with create_client_sync(TURSO_DATABASE_URL, auth_token=TURSO_AUTH_TOKEN) as client:
-            client.execute("CREATE TABLE IF NOT EXISTS paper_bot_store (id INTEGER PRIMARY KEY, state_json TEXT)")
-            res = client.execute("SELECT state_json FROM paper_bot_store WHERE id = 1")
-            if res.rows:
-                loaded = json.loads(res.rows[0][0])
-                if isinstance(loaded, dict) and "scalp" in loaded and "intraday" in loaded:
-                    loaded["scalp"].setdefault("be_count", 0)
-                    loaded["intraday"].setdefault("be_count", 0)
-                    paper_bot_state = loaded
-    except Exception as e:
-        print(f"[PAPER-BOT] Load skipped: {e}")
-
-def _save_paper_state_to_turso():
-    if not TURSO_DATABASE_URL or not TURSO_AUTH_TOKEN:
-        return
-    try:
-        with paper_bot_lock:
-            snap_json = json.dumps(paper_bot_state)
-        sql = "INSERT OR REPLACE INTO paper_bot_store (id, state_json) VALUES (1, ?)"
-        turso_write_queue.put({"sql": sql, "args": (snap_json,)})
-    except Exception:
-        pass
-
-def _group_fp_server(fp_raw, low_px, high_px, eff_step, close_px, live_rest_bench):
-    items = list(fp_raw.values()) if isinstance(fp_raw, dict) else (fp_raw or [])
-    buckets = {}
-    for l in items:
-        p = float(l.get("price", 0.0))
-        if p < low_px - eff_step * 2.5 or p > high_px + eff_step * 2.5:
-            continue
-        b_px = round(int(p / eff_step + 1e-9) * eff_step, 6)
-        g = buckets.get(b_px)
-        if g is None:
-            g = {
-                "price": b_px, "buy": 0.0, "sell": 0.0,
-                "volume": 0.0, "trades": 0, "bid_pulled": 0.0, "ask_pulled": 0.0
-            }
-            buckets[b_px] = g
-        g["buy"] += float(l.get("buy", 0.0))
-        g["sell"] += float(l.get("sell", 0.0))
-        g["volume"] += float(l.get("volume", 0.0))
-        g["trades"] += int(l.get("trades", 0))
-        bp = float(l.get("bid_pulled", 0.0))
-        ap = float(l.get("ask_pulled", 0.0))
-        pq = float(l.get("pulled_qty", 0.0))
-        if bp == 0.0 and ap == 0.0 and pq > 0.0:
-            if p <= close_px:
-                bp = pq
-            else:
-                ap = pq
-        g["bid_pulled"] += bp
-        g["ask_pulled"] += ap
-
-    rest_cap = max((live_rest_bench or 15.0) * 4.5, 45.0)
-    out = []
-    for g in buckets.values():
-        if g["volume"] <= 0 and g["bid_pulled"] <= 0 and g["ask_pulled"] <= 0:
-            continue
-        max_pull = max(g["volume"] * 3.5, rest_cap)
-        g["bid_pulled"] = min(g["bid_pulled"], max_pull)
-        g["ask_pulled"] = min(g["ask_pulled"], max_pull)
-        out.append(g)
-    out.sort(key=lambda x: x["price"])
-    return out
-
-def _pick_server_magnet_tp(side, entry_px, sl_dist, min_rr, max_rr, magnets):
-    min_d = sl_dist * min_rr
-    max_d = sl_dist * max_rr
-    valid = []
-    for m_px, m_lbl in magnets:
-        if side == "LONG" and (entry_px + min_d) <= m_px <= (entry_px + max_d):
-            valid.append((abs(m_px - entry_px), m_px, m_lbl))
-        elif side == "SHORT" and (entry_px - max_d) <= m_px <= (entry_px - min_d):
-            valid.append((abs(m_px - entry_px), m_px, m_lbl))
-    if valid:
-        valid.sort(key=lambda x: x[0])
-        return valid[0][1], valid[0][2]
-    fallback_tp = (entry_px + sl_dist * min_rr) if side == "LONG" else (entry_px - sl_dist * min_rr)
-    return fallback_tp, f"{min_rr}R-Target"
-
-def _evaluate_server_orderflow(sym, tf_key):
-    """Sniper V6 Server Bot Evaluator: Structure-Confirmed + Anti-Falling-Knife + True Wall Purging."""
-    raw_step = PRICE_STEP.get(sym, 1.0)
-    peer_sym = "ETHUSDT" if sym == "BTCUSDT" else "BTCUSDT"
-
-    with lock:
-        if not orderbook[sym]["initialized"]:
-            return None
-        c_list = list(candles[sym][tf_key])[-20:]
-        curr = current_candles[sym][tf_key]
-        if curr is not None:
-            c_list.append(finalize_candle(curr))
-        if len(c_list) < 8:
-            return None
-
-        peer_list = list(candles[peer_sym][tf_key])[-6:]
-        peer_curr = current_candles[peer_sym][tf_key]
-        if peer_curr is not None:
-            peer_list.append(finalize_candle(peer_curr))
-
-        last_c = c_list[-1]
-        prev_c = c_list[-2]
-        prev2_c = c_list[-3]
-        live_px = float(last_c["close"])
-        bids_dict = dict(orderbook[sym]["bids"])
-        asks_dict = dict(orderbook[sym]["asks"])
-        raw_dom_snap = {k: dict(v) for k, v in dom_raw_telemetry[sym].items()}
-
-    focus4 = c_list[-4:]
-    f_lo = min(float(x["low"]) for x in focus4)
-    f_hi = max(float(x["high"]) for x in focus4)
-    p_span = max((f_hi - f_lo) * 1.26, raw_step * 10)
-    raw_rows = p_span / raw_step
-    mult = 1
-    if raw_rows > 24:
-        needed = raw_rows / 24.0
-        nice_steps = [1, 2, 5, 10, 20, 25, 50, 100, 200, 500]
-        mult = next((s for s in nice_steps if s >= needed), int(needed) + 1)
-    eff_step = raw_step * mult
-
-    bucket_book = defaultdict(float)
-    bid_cluster_map = defaultdict(float)
-    ask_cluster_map = defaultdict(float)
-    near_bid_rest, near_ask_rest = 0.0, 0.0
-
-    for p_s, q in bids_dict.items():
-        pf = float(p_s)
-        b_k = round(int(pf / eff_step + 1e-9) * eff_step, 6)
-        bid_cluster_map[b_k] += q
-        if abs(pf - live_px) <= eff_step * 25:
-            bucket_book[f"B{int(pf / eff_step)}"] += q
-        if (live_px - eff_step * 8) <= pf <= live_px:
-            near_bid_rest += q
-
-    for p_s, q in asks_dict.items():
-        pf = float(p_s)
-        a_k = round(int(pf / eff_step + 1e-9) * eff_step, 6)
-        ask_cluster_map[a_k] += q
-        if abs(pf - live_px) <= eff_step * 25:
-            bucket_book[f"A{int(pf / eff_step)}"] += q
-        if live_px <= pf <= (live_px + eff_step * 8):
-            near_ask_rest += q
-
-    raw_dom_cluster = defaultdict(lambda: {
-        "ms_bid_add": 0.0, "ms_ask_add": 0.0,
-        "flash_bp": 0.0, "flash_ap": 0.0,
-        "aged_bp": 0.0, "aged_ap": 0.0,
-        "aged_bid_exec": 0.0, "aged_ask_exec": 0.0,
-        "ice_bid": 0.0, "ice_ask": 0.0
-    })
-    for px_k, d_obj in raw_dom_snap.items():
-        if abs(float(px_k) - live_px) <= eff_step * 25:
-            ck = round(int(float(px_k) / eff_step + 1e-9) * eff_step, 6)
-            rc_d = raw_dom_cluster[ck]
-            rc_d["ms_bid_add"] += float(d_obj.get("ms_bid_add", 0.0))
-            rc_d["ms_ask_add"] += float(d_obj.get("ms_ask_add", 0.0))
-            rc_d["flash_bp"] += float(d_obj.get("flash_bid_pull", 0.0))
-            rc_d["flash_ap"] += float(d_obj.get("flash_ask_pull", 0.0))
-            rc_d["aged_bp"] += float(d_obj.get("aged_bid_pull", 0.0))
-            rc_d["aged_ap"] += float(d_obj.get("aged_ask_pull", 0.0))
-            rc_d["aged_bid_exec"] += float(d_obj.get("aged_bid_exec", 0.0))
-            rc_d["aged_ask_exec"] += float(d_obj.get("aged_ask_exec", 0.0))
-            rc_d["ice_bid"] += float(d_obj.get("iceberg_bid", 0.0))
-            rc_d["ice_ask"] += float(d_obj.get("iceberg_ask", 0.0))
-
-    vals = [v for v in bucket_book.values() if v > 0]
-    live_rest_bench = (sum(vals) / len(vals)) if vals else 0.0
-
-    hist_c = c_list[:-1]
-    avg_flow_vol = max(sum(float(x.get("volume", 0)) for x in hist_c) / max(1, len(hist_c)), 0.001)
-    tot_hist_trades = sum(int(x.get("trades", 1)) for x in hist_c)
-    base_lot = max(sum(float(x.get("volume", 0)) for x in hist_c) / max(1, tot_hist_trades), 0.0001)
-    cur_rvol = float(last_c.get("volume", 0)) / avg_flow_vol
-
-    vis_buckets, vis_vol = 0, 0.0
-    for vc in c_list[-8:]:
-        g_fp = _group_fp_server(vc.get("footprint"), float(vc["low"]), float(vc["high"]), eff_step, float(vc["close"]), live_rest_bench)
-        vis_buckets += max(len([x for x in g_fp if x["volume"] > 0]), 1)
-        vis_vol += float(vc.get("volume", 0.0))
-    tf_avg_cell_vol = max(vis_vol / max(vis_buckets, 1), 0.001)
-    min_inst_cell_floor = (avg_flow_vol / 10.0) * 0.95
-    eff_cell_bench = max(tf_avg_cell_vol, min_inst_cell_floor)
-    heavy_lvl_bench = max(eff_cell_bench * 1.50, min(eff_cell_bench * 2.2, live_rest_bench * 1.25)) if live_rest_bench > 0 else eff_cell_bench * 1.65
-
-    smt_bias = 0
-    if len(peer_list) >= 6:
-        c6 = c_list[-6:]
-        p6 = peer_list[-6:]
-        if (float(c6[-1]["low"]) <= min(float(x["low"]) for x in c6[:-1])) != (float(p6[-1]["low"]) <= min(float(x["low"]) for x in p6[:-1])):
-            smt_bias = 1
-        elif (float(c6[-1]["high"]) >= max(float(x["high"]) for x in c6[:-1])) != (float(p6[-1]["high"]) >= max(float(x["high"]) for x in p6[:-1])):
-            smt_bias = -1
-
-    macro_hi = max(float(x["high"]) for x in c_list)
-    macro_lo = min(float(x["low"]) for x in c_list)
-    macro_span = max(macro_hi - macro_lo, raw_step)
-    sum_ranges = sum(max(float(x["high"]) - float(x["low"]), raw_step) for x in c_list)
-    net_move = live_px - float(c_list[0]["open"])
-    efficiency = abs(net_move) / max(sum_ranges, raw_step)
-    range_location = (live_px - macro_lo) / macro_span
-
-    # Strict Candle-Close AND Live-Price Wall Validity (Never holds broken walls in a trend!)
-    def is_bid_wall_valid(wall_px, formed_idx):
-        for m in range(formed_idx + 1, len(c_list) - 1):
-            if float(c_list[m]["close"]) < wall_px - eff_step * 0.20:
-                return False
-        return live_px >= wall_px - eff_step * 0.50
-
-    def is_ask_wall_valid(wall_px, formed_idx):
-        for m in range(formed_idx + 1, len(c_list) - 1):
-            if float(c_list[m]["close"]) > wall_px + eff_step * 0.20:
-                return False
-        return live_px <= wall_px + eff_step * 0.50
-
-    tot_cvd = 0.0
-    poc_up, poc_dn = 0, 0
-    macro_bid_abs, macro_ask_abs = 0, 0
-    macro_bull_disps, macro_bear_disps = 0, 0
-    macro_bp, macro_ap = 0.0, 0.0
-
-    for idx, mc in enumerate(c_list):
-        tot_cvd += float(mc.get("delta", 0.0))
-        if idx > 0 and mc.get("poc") and c_list[idx - 1].get("poc"):
-            if float(mc["poc"]) > float(c_list[idx - 1]["poc"]):
-                poc_up += 1
-            elif float(mc["poc"]) < float(c_list[idx - 1]["poc"]):
-                poc_dn += 1
-
-        mfp = _group_fp_server(mc.get("footprint"), float(mc["low"]), float(mc["high"]), eff_step, float(mc["close"]), live_rest_bench)
-        act_cells = [x for x in mfp if x["volume"] > 0]
-        c_avg_v = max(float(mc.get("volume", 1.0)) / max(len(act_cells), 1), min_inst_cell_floor)
-        c_heavy_cut = max(c_avg_v * 1.55, heavy_lvl_bench * 0.85)
-        mc_hi, mc_lo, mc_cls, mc_opn = float(mc["high"]), float(mc["low"]), float(mc["close"]), float(mc["open"])
-        mc_span = max(mc_hi - mc_lo, eff_step)
-        lo_swing_top = mc_lo + mc_span * 0.42
-        hi_swing_bot = mc_hi - mc_span * 0.42
-
-        for i_l, l in enumerate(mfp):
-            sv, bv = l["sell"], l["buy"]
-            bp, ap = l["bid_pulled"], l["ask_pulled"]
-            clus_s, clus_b = sv, bv
-            if i_l > 0 and abs(mfp[i_l - 1]["price"] - l["price"]) <= eff_step * 1.5:
-                clus_s += mfp[i_l - 1]["sell"]
-                clus_b += mfp[i_l - 1]["buy"]
-            if i_l + 1 < len(mfp) and abs(mfp[i_l + 1]["price"] - l["price"]) <= eff_step * 1.5:
-                clus_s += mfp[i_l + 1]["sell"]
-                clus_b += mfp[i_l + 1]["buy"]
-            clus_tot = clus_s + clus_b
-            clus_b_pct = (clus_s / clus_tot) * 100.0 if clus_tot > 0 else 0.0
-            clus_a_pct = (clus_b / clus_tot) * 100.0 if clus_tot > 0 else 0.0
-
-            macro_bp += bp
-            macro_ap += ap
-            is_b_abs = is_bid_wall_valid(l["price"], idx) and l["price"] <= lo_swing_top and clus_s >= c_heavy_cut * 1.3 and clus_b_pct >= 58.0 and mc_cls > l["price"] + eff_step * 0.4
-            is_a_abs = is_ask_wall_valid(l["price"], idx) and l["price"] >= hi_swing_bot and clus_b >= c_heavy_cut * 1.3 and clus_a_pct >= 58.0 and mc_cls < l["price"] - eff_step * 0.4
-            if is_b_abs:
-                macro_bid_abs += 1
-            if is_a_abs:
-                macro_ask_abs += 1
-            if not is_a_abs and bv > sv * 2.5 and bv >= c_heavy_cut and mc_cls > l["price"] + eff_step * 0.3 and mc_cls > mc_opn:
-                macro_bull_disps += 1
-            if not is_b_abs and sv > bv * 2.5 and sv >= c_heavy_cut and mc_cls < l["price"] - eff_step * 0.3 and mc_cls < mc_opn:
-                macro_bear_disps += 1
-
-    macro_pull_delta = macro_bp - macro_ap
-    net_macro = 0
-    if macro_bid_abs > macro_ask_abs:
-        net_macro += min(30, 14 + (macro_bid_abs - macro_ask_abs) * 4)
-    elif macro_ask_abs > macro_bid_abs:
-        net_macro -= min(30, 14 + (macro_ask_abs - macro_bid_abs) * 4)
-    if macro_bull_disps > macro_bear_disps:
-        net_macro += min(24, 10 + (macro_bull_disps - macro_bear_disps) * 4)
-    elif macro_bear_disps > macro_bull_disps:
-        net_macro -= min(24, 10 + (macro_bear_disps - macro_bull_disps) * 4)
-    if macro_pull_delta < -avg_flow_vol * 0.15:
-        net_macro += 18
-    elif macro_pull_delta > avg_flow_vol * 0.15:
-        net_macro -= 18
-    if poc_up > poc_dn:
-        net_macro += 16
-    elif poc_dn > poc_up:
-        net_macro -= 16
-    if tot_cvd > 0 and (net_move >= 0 or macro_bid_abs > macro_ask_abs):
-        net_macro += 12
-    elif tot_cvd < 0 and (net_move <= 0 or macro_ask_abs > macro_bid_abs):
-        net_macro -= 12
-
-    if net_macro > 0 and macro_ask_abs > macro_bid_abs and macro_bear_disps >= macro_bull_disps:
-        net_macro = -20
-    elif net_macro < 0 and macro_bid_abs > macro_ask_abs and macro_bull_disps >= macro_bear_disps:
-        net_macro = 20
-
-    # 6-Candle Structure Cluster Evaluation (Exact Row-Level Matching with Frontend!)
-    tot_aged_10s_bp = sum(v["aged_bp"] for v in raw_dom_cluster.values())
-    tot_aged_10s_ap = sum(v["aged_ap"] for v in raw_dom_cluster.values())
-    tot_aged_bid_abs = sum(v["aged_bid_exec"] for v in raw_dom_cluster.values())
-    tot_aged_ask_abs = sum(v["aged_ask_exec"] for v in raw_dom_cluster.values())
-    tot_flash_bp = sum(v["flash_bp"] for v in raw_dom_cluster.values())
-    tot_flash_ap = sum(v["flash_ap"] for v in raw_dom_cluster.values())
-    tot_ms_bid_add = sum(v["ms_bid_add"] for v in raw_dom_cluster.values())
-    tot_ms_ask_add = sum(v["ms_ask_add"] for v in raw_dom_cluster.values())
-    tot_ice_bid = sum(v["ice_bid"] for p_k, v in raw_dom_cluster.items() if p_k <= live_px + eff_step * 0.5)
-    tot_ice_ask = sum(v["ice_ask"] for p_k, v in raw_dom_cluster.items() if p_k >= live_px - eff_step * 0.5)
-
-    r_bid_abs, r_ask_abs = 0, 0
-    disp_bull_levels, disp_bear_levels = 0, 0
-    lowest_bid_abs_px, highest_ask_abs_px = None, None
-    fp_3c_bp, fp_3c_ap = 0.0, 0.0
-
-    struct_set = c_list[-6:]
-    for s_idx, rc in enumerate(struct_set):
-        global_idx = len(c_list) - len(struct_set) + s_idx
-        is_rec3 = s_idx >= len(struct_set) - 3
-        rc_hi, rc_lo = float(rc["high"]), float(rc["low"])
-        rc_cls, rc_opn = float(rc["close"]), float(rc["open"])
-        rc_rng = max(rc_hi - rc_lo, raw_step * 0.5)
-        rc_cls_pos = (rc_cls - rc_lo) / rc_rng
-        lo_zone = rc_lo + rc_rng * 0.45
-        hi_zone = rc_hi - rc_rng * 0.45
-
-        g_list = _group_fp_server(rc.get("footprint"), rc_lo, rc_hi, eff_step, rc_cls, live_rest_bench)
-        for i_g, gl in enumerate(g_list):
-            if is_rec3:
-                fp_3c_bp += gl["bid_pulled"]
-                fp_3c_ap += gl["ask_pulled"]
-
-            clus_s, clus_b = gl["sell"], gl["buy"]
-            if i_g > 0 and abs(g_list[i_g - 1]["price"] - gl["price"]) <= eff_step * 1.5:
-                clus_s += g_list[i_g - 1]["sell"]
-                clus_b += g_list[i_g - 1]["buy"]
-            if i_g + 1 < len(g_list) and abs(g_list[i_g + 1]["price"] - gl["price"]) <= eff_step * 1.5:
-                clus_s += g_list[i_g + 1]["sell"]
-                clus_b += g_list[i_g + 1]["buy"]
-            clus_tot = clus_s + clus_b
-            clus_b_pct = (clus_s / clus_tot) * 100.0 if clus_tot > 0 else 0.0
-            clus_a_pct = (clus_b / clus_tot) * 100.0 if clus_tot > 0 else 0.0
-            churn = clus_tot >= eff_cell_bench * 2.3 and clus_b_pct >= 42.0 and clus_a_pct >= 42.0
-            b_rest_here = bid_cluster_map.get(gl["price"], 0.0)
-            a_rest_here = ask_cluster_map.get(gl["price"], 0.0)
-            raw_d = raw_dom_cluster.get(gl["price"])
-
-            bid_rot_up = (rc_cls >= rc_opn or rc_cls_pos >= 0.45) and (rc_cls > gl["price"] + eff_step * 0.4)
-            ask_rot_dn = (rc_cls <= rc_opn or rc_cls_pos <= 0.55) and (rc_cls < gl["price"] - eff_step * 0.4)
-
-            is_bid_abs = is_bid_wall_valid(gl["price"], global_idx) and gl["price"] <= lo_zone and bid_rot_up and (
-                (clus_s >= eff_cell_bench * 1.75 and clus_b_pct >= 58.0 and gl["sell"] >= eff_cell_bench * 0.85)
-                or churn
-                or (gl["sell"] >= eff_cell_bench * 1.15 and b_rest_here >= max(live_rest_bench * 1.35, eff_cell_bench))
-                or (raw_d and raw_d["ice_bid"] >= eff_cell_bench * 0.65)
-            )
-            is_ask_abs = is_ask_wall_valid(gl["price"], global_idx) and gl["price"] >= hi_zone and ask_rot_dn and (
-                (clus_b >= eff_cell_bench * 1.75 and clus_a_pct >= 58.0 and gl["buy"] >= eff_cell_bench * 0.85)
-                or churn
-                or (gl["buy"] >= eff_cell_bench * 1.15 and a_rest_here >= max(live_rest_bench * 1.35, eff_cell_bench))
-                or (raw_d and raw_d["ice_ask"] >= eff_cell_bench * 0.65)
-            )
-
-            if is_bid_abs:
-                r_bid_abs += 1
-                if lowest_bid_abs_px is None or gl["price"] < lowest_bid_abs_px:
-                    lowest_bid_abs_px = gl["price"]
-
-            if is_ask_abs:
-                r_ask_abs += 1
-                if highest_ask_abs_px is None or gl["price"] > highest_ask_abs_px:
-                    highest_ask_abs_px = gl["price"]
-
-            if is_rec3:
-                if not is_ask_abs and gl["buy"] > gl["sell"] * 2.5 and gl["buy"] >= eff_cell_bench * 1.4 and rc_cls > gl["price"] + eff_step * 0.3:
-                    disp_bull_levels += 1
-                if not is_bid_abs and gl["sell"] > gl["buy"] * 2.5 and gl["sell"] >= eff_cell_bench * 1.4 and rc_cls < gl["price"] - eff_step * 0.3:
-                    disp_bear_levels += 1
-
-    tot_aged_10s_bp = max(tot_aged_10s_bp, fp_3c_bp)
-    tot_aged_10s_ap = max(tot_aged_10s_ap, fp_3c_ap)
-    aged_10s_pull_delta = tot_aged_10s_bp - tot_aged_10s_ap
-    aged_10s_abs_delta = tot_aged_bid_abs - tot_aged_ask_abs
-    ms_live_dom_delta = (tot_ms_bid_add - tot_flash_bp) - (tot_ms_ask_add - tot_flash_ap)
-
-    c_range = max(float(last_c["high"]) - float(last_c["low"]), raw_step * 0.5)
-    close_pos = (live_px - float(last_c["low"])) / c_range
-    last_delta = float(last_c.get("delta", 0.0))
-
-    cur_poc = float(last_c["poc"]) if last_c.get("poc") is not None else (float(last_c["high"]) + float(last_c["low"])) * 0.5
-    prev_poc = float(prev_c["poc"]) if prev_c.get("poc") is not None else (float(prev_c["high"]) + float(prev_c["low"])) * 0.5
-
-    s_poc_up, s_poc_dn = 0, 0
-    last4 = c_list[-4:]
-    for m in range(1, len(last4)):
-        if last4[m].get("poc") is not None and last4[m - 1].get("poc") is not None:
-            if float(last4[m]["poc"]) > float(last4[m - 1]["poc"]):
-                s_poc_up += 1
-            elif float(last4[m]["poc"]) < float(last4[m - 1]["poc"]):
-                s_poc_dn += 1
-
-    prev5_hi = max(float(x["high"]) for x in c_list[-7:-1])
-    prev5_lo = min(float(x["low"]) for x in c_list[-7:-1])
-
-    closed6 = c_list[:-1][-6:]
-    avg_c_rng = sum(max(float(x["high"]) - float(x["low"]), raw_step) for x in closed6) / max(1, len(closed6))
-    avg_6c_px = sum(float(x["close"]) for x in closed6) / max(1, len(closed6))
-    anchor_bull, anchor_bear = 0, 0
-    anchor_sup, anchor_res = None, None
-    prev_closed_px = float(prev_c["close"])
-    prev_open_px = float(prev_c["open"])
-
-    for cc in closed6:
-        cc_rng = max(float(cc["high"]) - float(cc["low"]), raw_step * 0.5)
-        cc_pos = (float(cc["close"]) - float(cc["low"])) / cc_rng
-        cc_d = float(cc.get("delta", 0.0))
-
-        if cc_d < -eff_cell_bench * 0.35 and cc_pos >= 0.55 and prev_closed_px >= float(cc["low"]) and live_px >= float(cc["low"]):
-            anchor_bull += 20
-            anchor_sup = float(cc["low"]) if anchor_sup is None else min(anchor_sup, float(cc["low"]))
-        elif cc_d > eff_cell_bench * 0.35 and cc_pos <= 0.45 and prev_closed_px <= float(cc["high"]) and live_px <= float(cc["high"]):
-            anchor_bear += 20
-            anchor_res = float(cc["high"]) if anchor_res is None else max(anchor_res, float(cc["high"]))
-        elif cc_d > eff_cell_bench * 0.45 and float(cc["close"]) > float(cc["open"]) and cc_pos >= 0.68 and live_px >= float(cc["open"]):
-            anchor_bull += 14
-        elif cc_d < -eff_cell_bench * 0.45 and float(cc["close"]) < float(cc["open"]) and cc_pos <= 0.32 and live_px <= float(cc["open"]):
-            anchor_bear += 14
-
-    if r_bid_abs > r_ask_abs:
-        anchor_bull += min(28, 14 + (r_bid_abs - r_ask_abs) * 5)
-    elif r_ask_abs > r_bid_abs:
-        anchor_bear += min(28, 14 + (r_ask_abs - r_bid_abs) * 5)
-
-    if tot_ice_bid > tot_ice_ask * 1.3 or aged_10s_abs_delta > eff_cell_bench * 0.4:
-        anchor_bull += 16
-    elif tot_ice_ask > tot_ice_bid * 1.3 or aged_10s_abs_delta < -eff_cell_bench * 0.4:
-        anchor_bear += 16
-
-    if s_poc_up > s_poc_dn:
-        anchor_bull += 14
-    elif s_poc_dn > s_poc_up:
-        anchor_bear += 14
-
-    is_big_exp = c_range >= avg_c_rng * 1.55
-
-    # Sweep Reject MUST also be green/reclaiming (for bull) or red/rejecting (for bear)!
-    bull_sweep_reject = (
-        (float(last_c["low"]) < prev5_lo or float(prev_c["low"]) < prev5_lo)
-        and live_px > prev5_lo and live_px > float(last_c["open"])
-        and (close_pos >= 0.55 or r_bid_abs > 0 or tot_ice_bid > 0 or tot_aged_bid_abs > 0)
-    )
-    bear_sweep_reject = (
-        (float(last_c["high"]) > prev5_hi or float(prev_c["high"]) > prev5_hi)
-        and live_px < prev5_hi and live_px < float(last_c["open"])
-        and (close_pos <= 0.45 or r_ask_abs > 0 or tot_ice_ask > 0 or tot_aged_ask_abs > 0)
-    )
-
-    bull_breakout_drive = (
-        float(last_c["high"]) > prev5_hi and live_px > prev5_hi and live_px > float(last_c["open"])
-        and close_pos >= 0.62 and disp_bull_levels > 0 and r_ask_abs == 0
-        and (aged_10s_pull_delta < -eff_cell_bench * 0.15 or ms_live_dom_delta > 0 or near_bid_rest >= near_ask_rest * 1.15)
-    )
-    bear_breakdown_drive = (
-        float(last_c["low"]) < prev5_lo and live_px < prev5_lo and live_px < float(last_c["open"])
-        and close_pos <= 0.38 and disp_bear_levels > 0 and r_bid_abs == 0
-        and (aged_10s_pull_delta > eff_cell_bench * 0.15 or ms_live_dom_delta < 0 or near_ask_rest >= near_bid_rest * 1.15)
-    )
-
-    # Strict Exhaustion Trap: NEVER trigger Bear Exhaustion (Long) on a red falling candle!
-    is_bull_exhaust = (
-        bear_sweep_reject
-        or (live_px < float(last_c["open"]) and last_delta > eff_cell_bench * 0.45 and close_pos <= 0.42 and r_ask_abs > 0)
-    )
-    is_bear_exhaust = (
-        bull_sweep_reject
-        or (live_px > float(last_c["open"]) and last_delta < -eff_cell_bench * 0.45 and close_pos >= 0.58 and r_bid_abs > 0)
-    )
-
-    inst_bull_drive = (
-        bull_breakout_drive or (
-            not is_bull_exhaust and anchor_bull >= anchor_bear
-            and live_px > float(last_c["open"])
-            and (disp_bull_levels > disp_bear_levels or aged_10s_pull_delta < -eff_cell_bench * 0.20 or ms_live_dom_delta > eff_cell_bench * 0.40)
-            and live_px > cur_poc and prev_closed_px >= prev_poc
-            and close_pos >= 0.60 and range_location <= 0.84
-        )
-    )
-    inst_bear_drive = (
-        bear_breakdown_drive or (
-            not is_bear_exhaust and anchor_bear >= anchor_bull
-            and live_px < float(last_c["open"])
-            and (disp_bear_levels > disp_bull_levels or aged_10s_pull_delta > eff_cell_bench * 0.20 or ms_live_dom_delta < -eff_cell_bench * 0.40)
-            and live_px < cur_poc and prev_closed_px <= prev_poc
-            and close_pos <= 0.40 and range_location >= 0.16
-        )
-    )
-
-    cluster_long_buildup = (anchor_bull >= anchor_bear + 15) and not inst_bear_drive and live_px >= float(last_c["open"])
-    cluster_short_buildup = (anchor_bear >= anchor_bull + 15) and not inst_bull_drive and live_px <= float(last_c["open"])
-    retail_buys_trapped = is_bull_exhaust
-    retail_sells_trapped = is_bear_exhaust
-
-    naked_pocs, unfinished_levels = [], []
-    min_ub_vol = max(base_lot * 0.8, 0.05)
-    for i in range(len(c_list) - 1):
-        hc = c_list[i]
-        pc = hc.get("poc")
-        if pc is not None and not any(float(c_list[j]["low"]) <= float(pc) <= float(c_list[j]["high"]) for j in range(i + 1, len(c_list))):
-            naked_pocs.append(float(pc))
-        g_fp = _group_fp_server(hc.get("footprint"), float(hc["low"]), float(hc["high"]), eff_step, float(hc["close"]), live_rest_bench)
-        act_fp = [x for x in g_fp if x["volume"] > 0]
-        if act_fp:
-            hi_l, lo_l = max(act_fp, key=lambda x: x["price"]), min(act_fp, key=lambda x: x["price"])
-            if hi_l["buy"] >= min_ub_vol and hi_l["sell"] >= min_ub_vol and not any(float(c_list[j]["high"]) > hi_l["price"] + eff_step * 0.2 for j in range(i + 1, len(c_list))):
-                unfinished_levels.append((hi_l["price"], "UB-HIGH"))
-            if lo_l["buy"] >= min_ub_vol and lo_l["sell"] >= min_ub_vol and not any(float(c_list[j]["low"]) < lo_l["price"] - eff_step * 0.2 for j in range(i + 1, len(c_list))):
-                unfinished_levels.append((lo_l["price"], "UB-LOW"))
-    magnets = [(p, "nPOC") for p in naked_pocs] + unfinished_levels
-
-    scalp_pts = anchor_bull - anchor_bear
-    if bull_sweep_reject or bull_breakout_drive:
-        scalp_pts += 22
-    if bear_sweep_reject or bear_breakdown_drive:
-        scalp_pts -= 22
-
-    wall_10s_state = "NEU"
-    if aged_10s_pull_delta < -eff_cell_bench * 0.20 or aged_10s_abs_delta > eff_cell_bench * 0.35:
-        scalp_pts += 22
-        wall_10s_state = "BULL"
-    elif aged_10s_pull_delta > eff_cell_bench * 0.20 or aged_10s_abs_delta < -eff_cell_bench * 0.35:
-        scalp_pts -= 22
-        wall_10s_state = "BEAR"
-
-    min_book_floor = eff_cell_bench * 1.3
-    live_dom_state = "NEU"
-    if (near_bid_rest >= min_book_floor and near_bid_rest > near_ask_rest * 1.25) or ms_live_dom_delta > eff_cell_bench * 0.35:
-        scalp_pts += 14
-        live_dom_state = "BULL"
-    elif (near_ask_rest >= min_book_floor and near_ask_rest > near_bid_rest * 1.25) or ms_live_dom_delta < -eff_cell_bench * 0.35:
-        scalp_pts -= 14
-        live_dom_state = "BEAR"
-
-    delta_state = "NEU"
-    if is_bear_exhaust:
-        scalp_pts += 20
-        delta_state = "BULL"
-    elif is_bull_exhaust:
-        scalp_pts -= 20
-        delta_state = "BEAR"
-    elif inst_bull_drive:
-        scalp_pts += 14
-        delta_state = "BULL"
-    elif inst_bear_drive:
-        scalp_pts -= 14
-        delta_state = "BEAR"
-
-    disp_state = "NEU"
-    if disp_bull_levels > disp_bear_levels and not is_bull_exhaust:
-        scalp_pts += 16
-        disp_state = "BULL"
-    elif disp_bear_levels > disp_bull_levels and not is_bear_exhaust:
-        scalp_pts -= 16
-        disp_state = "BEAR"
-
-    loc_state = "NEU"
-    if live_px >= cur_poc and prev_closed_px >= prev_poc and not is_bull_exhaust:
-        scalp_pts += 12
-        loc_state = "BULL"
-    elif live_px <= cur_poc and prev_closed_px <= prev_poc and not is_bear_exhaust:
-        scalp_pts -= 12
-        loc_state = "BEAR"
-
-    if smt_bias == 1:
-        scalp_pts += 10
-    elif smt_bias == -1:
-        scalp_pts -= 10
-
-    if scalp_pts > 0 and range_location >= 0.82 and not bull_sweep_reject and not bull_breakout_drive:
-        scalp_pts = min(scalp_pts, 18)
-    elif scalp_pts < 0 and range_location <= 0.18 and not bear_sweep_reject and not bear_breakdown_drive:
-        scalp_pts = max(scalp_pts, -18)
-
-    exec_vs_abs_state = "BULL" if inst_bull_drive else ("BEAR" if inst_bear_drive else ("BULL" if cluster_long_buildup else ("BEAR" if cluster_short_buildup else "NEU")))
-    s_states = [
-        exec_vs_abs_state,
-        "BULL" if (r_bid_abs > r_ask_abs or tot_ice_bid > tot_ice_ask * 1.25) else ("BEAR" if (r_ask_abs > r_bid_abs or tot_ice_ask > tot_ice_bid * 1.25) else "NEU"),
-        wall_10s_state,
-        live_dom_state,
-        delta_state,
-        loc_state,
-        disp_state,
-        "BULL" if range_location <= 0.35 else ("BEAR" if range_location >= 0.65 else "NEU"),
-        "BULL" if s_poc_up > s_poc_dn else ("BEAR" if s_poc_dn > s_poc_up else "NEU"),
-        "BULL" if (bull_sweep_reject or bull_breakout_drive) else ("BEAR" if (bear_sweep_reject or bear_breakdown_drive) else "NEU"),
-        "BULL" if smt_bias == 1 else ("BEAR" if smt_bias == -1 else "NEU"),
-        exec_vs_abs_state if cur_rvol >= 0.85 else "NEU",
-    ]
-    s_bull, s_bear, s_neu = s_states.count("BULL"), s_states.count("BEAR"), s_states.count("NEU")
-
-    intra_pts = net_macro
-    if s_poc_up > s_poc_dn:
-        intra_pts += 14
-    elif s_poc_dn > s_poc_up:
-        intra_pts -= 14
-    if smt_bias == 1:
-        intra_pts += 12
-    elif smt_bias == -1:
-        intra_pts -= 12
-
-    if intra_pts > 0 and macro_ask_abs > macro_bid_abs and s_poc_dn >= s_poc_up:
-        intra_pts = -20
-    elif intra_pts < 0 and macro_bid_abs > macro_ask_abs and s_poc_up >= s_poc_dn:
-        intra_pts = 20
-
-    sess_pocs = [float(x["poc"]) for x in c_list[-15:] if x.get("poc") is not None]
-    avg_sess_poc = (sum(sess_pocs) / len(sess_pocs)) if sess_pocs else live_px
-    ub_hi_cnt = sum(1 for px, t in unfinished_levels if t == "UB-HIGH" and px > live_px)
-    ub_lo_cnt = sum(1 for px, t in unfinished_levels if t == "UB-LOW" and px < live_px)
-    npoc_above = sum(1 for px in naked_pocs if px > live_px)
-    npoc_below = sum(1 for px in naked_pocs if px < live_px)
-
-    i_states = [
-        "BULL" if tot_cvd > 0 else ("BEAR" if tot_cvd < 0 else "NEU"),
-        "BULL" if macro_bid_abs > macro_ask_abs else ("BEAR" if macro_ask_abs > macro_bid_abs else "NEU"),
-        "BULL" if s_poc_up > s_poc_dn else ("BEAR" if s_poc_dn > s_poc_up else "NEU"),
-        "BULL" if macro_pull_delta < 0 else ("BEAR" if macro_pull_delta > 0 else "NEU"),
-        "BULL" if anchor_bull > anchor_bear else ("BEAR" if anchor_bear > anchor_bull else "NEU"),
-        "BULL" if live_px > avg_sess_poc + eff_step else ("BEAR" if live_px < avg_sess_poc - eff_step else "NEU"),
-        "BULL" if ub_hi_cnt > ub_lo_cnt else ("BEAR" if ub_lo_cnt > ub_hi_cnt else "NEU"),
-        "BULL" if npoc_above > npoc_below else ("BEAR" if npoc_below > npoc_above else "NEU"),
-        "BULL" if (near_bid_rest >= min_book_floor and near_bid_rest > near_ask_rest * 1.30) else ("BEAR" if (near_ask_rest >= min_book_floor and near_ask_rest > near_bid_rest * 1.30) else "NEU"),
-        "BULL" if smt_bias == 1 else ("BEAR" if smt_bias == -1 else "NEU"),
-    ]
-    i_bull, i_bear, i_neu = i_states.count("BULL"), i_states.count("BEAR"), i_states.count("NEU")
-
-    tf_sec = TIMEFRAMES.get(tf_key, 300)
-    candle_age_sec = (now_ms() - int(last_c["start"])) / 1000.0
-
-    # Strict Structure & Candle Confirmation Flags (Prevents Falling-Knife Longs & Top Shorts!)
-    prev_bull_confirmed = (prev_closed_px > prev_open_px and live_px >= prev_poc) or (live_px > float(prev_c["high"]))
-    prev_bear_confirmed = (prev_closed_px < prev_open_px and live_px <= prev_poc) or (live_px < float(prev_c["low"]))
-    structure_up = (live_px >= avg_6c_px and prev_closed_px >= float(prev2_c["low"])) or bull_sweep_reject or bull_breakout_drive
-    structure_dn = (live_px <= avg_6c_px and prev_closed_px <= float(prev2_c["high"])) or bear_sweep_reject or bear_breakdown_drive
-
-    return {
-        "live_px": live_px,
-        "high": float(last_c["high"]),
-        "low": float(last_c["low"]),
-        "open": float(last_c["open"]),
-        "cur_poc": cur_poc,
-        "prev_poc": prev_poc,
-        "prev_lo": float(prev_c["low"]),
-        "prev_hi": float(prev_c["high"]),
-        "lowest_bid_abs_px": lowest_bid_abs_px,
-        "highest_ask_abs_px": highest_ask_abs_px,
-        "step": raw_step,
-        "eff_step": eff_step,
-        "rvol": cur_rvol,
-        "efficiency": efficiency,
-        "range_location": range_location,
-        "candle_age_sec": candle_age_sec,
-        "tf_sec": tf_sec,
-        "inst_bull_drive": inst_bull_drive,
-        "inst_bear_drive": inst_bear_drive,
-        "bull_breakout_drive": bull_breakout_drive,
-        "bear_breakdown_drive": bear_breakdown_drive,
-        "cluster_long_buildup": cluster_long_buildup,
-        "cluster_short_buildup": cluster_short_buildup,
-        "retail_buys_trapped": retail_buys_trapped,
-        "retail_sells_trapped": retail_sells_trapped,
-        "bull_sweep_reject": bull_sweep_reject,
-        "bear_sweep_reject": bear_sweep_reject,
-        "prev_bull_confirmed": prev_bull_confirmed,
-        "prev_bear_confirmed": prev_bear_confirmed,
-        "structure_up": structure_up,
-        "structure_dn": structure_dn,
-        "s_poc_up": s_poc_up,
-        "s_poc_dn": s_poc_dn,
-        "tot_cvd": tot_cvd,
-        "r_bid_abs": r_bid_abs,
-        "r_ask_abs": r_ask_abs,
-        "s_pts": scalp_pts, "s_bull": s_bull, "s_bear": s_bear, "s_neu": s_neu,
-        "i_pts": intra_pts, "i_bull": i_bull, "i_bear": i_bear, "i_neu": i_neu,
-        "prev5_hi": prev5_hi, "prev5_lo": prev5_lo,
-        "magnets": magnets,
-    }
-
-def _check_book_sl_tp(book, sig, mode="scalp"):
-    act = book.get("active")
-    if not act:
-        return False
-
-    bounds = paper_post_entry_bounds.get(mode, {})
-    live_px = sig["live_px"]
-    hi = bounds["high"] if bounds.get("high") is not None else live_px
-    lo = bounds["low"] if bounds.get("low") is not None else live_px
-
-    entry_px = float(act["entry"])
-    init_risk = float(act.get("init_risk", abs(entry_px - float(act["sl"]))))
-    dec = 4 if sig["step"] < 0.01 else (2 if sig["step"] < 1 else 1)
-
-    # SMART BREATHING TRAIL: Gives trade room to hit 1.35R TP without premature BE choke!
-    if init_risk > 0:
-        lock_prof = max(entry_px * 0.0018, init_risk * 0.38)
-        if act["side"] == "LONG":
-            if hi >= (entry_px + init_risk * 1.25) and float(act["sl"]) < (entry_px + init_risk * 0.80):
-                act["sl"] = round(entry_px + init_risk * 0.80, dec)
-                act["be_locked"] = "TRAIL"
-            elif not act.get("be_locked") and hi >= (entry_px + init_risk * 1.08):
-                act["sl"] = round(entry_px + lock_prof, dec)
-                act["be_locked"] = "BE"
-        else:
-            if lo <= (entry_px - init_risk * 1.25) and float(act["sl"]) > (entry_px - init_risk * 0.80):
-                act["sl"] = round(entry_px - init_risk * 0.80, dec)
-                act["be_locked"] = "TRAIL"
-            elif not act.get("be_locked") and lo <= (entry_px - init_risk * 1.08):
-                act["sl"] = round(entry_px - lock_prof, dec)
-                act["be_locked"] = "BE"
-
-    exit_px, outcome = None, None
-    if act["side"] == "LONG":
-        if hi >= act["tp"]:
-            exit_px = act["tp"]
-            outcome = f"TP HIT ({act.get('tp_tag', 'TARGET')}) ✅"
-        elif lo <= act["sl"]:
-            exit_px = act["sl"]
-            outcome = "TRAIL WIN 🎯" if act.get("be_locked") == "TRAIL" else ("BE+ LOCK 🔒" if act.get("be_locked") == "BE" else "SL HIT ❌")
-    else:
-        if lo <= act["tp"]:
-            exit_px = act["tp"]
-            outcome = f"TP HIT ({act.get('tp_tag', 'TARGET')}) ✅"
-        elif hi >= act["sl"]:
-            exit_px = act["sl"]
-            outcome = "TRAIL WIN 🎯" if act.get("be_locked") == "TRAIL" else ("BE+ LOCK 🔒" if act.get("be_locked") == "BE" else "SL HIT ❌")
-
-    if exit_px is None:
-        return False
-
-    notional = float(act["margin"]) * float(act["leverage"])
-    pct = ((exit_px - entry_px) / entry_px) if act["side"] == "LONG" else ((entry_px - exit_px) / entry_px)
-    net_pnl = (notional * pct) - (notional * 0.0012)
-
-    book["balance"] = round(max(0.0, float(book["balance"]) + net_pnl), 3)
-    book.setdefault("be_count", 0)
-    if "BE+ LOCK" in outcome:
-        book["be_count"] += 1
-    elif net_pnl > 0:
-        book["wins"] += 1
-    else:
-        book["losses"] += 1
-
-    book["history"].insert(0, {
-        "time": time.strftime("%H:%M:%S", time.gmtime(time.time() + 19800)),
-        "symbol": act["symbol"], "tf": act["tf"], "side": act["side"],
-        "entry": act["entry"], "exit": round(exit_px, dec),
-        "outcome": outcome, "pnl": round(net_pnl, 3), "reason": act["reason"]
-    })
-    book["history"] = book["history"][:12]
-    book["active"] = None
-    book["last_close"] = time.time()
-    paper_post_entry_bounds[mode] = {"high": None, "low": None}
-    return True
-
-def _paper_bot_worker():
-    _load_paper_state_from_turso()
-    while True:
-        try:
-            with paper_bot_lock:
-                enabled = paper_bot_state.get("enabled", False)
-                sym = paper_bot_state.get("symbol", "BTCUSDT")
-                tf_key = paper_bot_state.get("tf", "5m")
-                lev = int(paper_bot_state.get("leverage", 10))
-
-            if not enabled:
-                time.sleep(10.0)
-                continue
-
-            time.sleep(6.0)
-
-            sig = _evaluate_server_orderflow(sym, tf_key)
-            if not sig:
-                continue
-
-            changed = False
-            now_s = time.time()
-            dec = 4 if sig["step"] < 0.01 else (2 if sig["step"] < 1 else 1)
-
-            # Timeframe-Adaptive Maturity Gate (Wait at least 35% of candle duration so opening wick traps finish!)
-            min_wait_sec = max(30.0, min(sig["tf_sec"] * 0.35, 110.0))
-
-            with paper_bot_lock:
-                if _check_book_sl_tp(paper_bot_state["scalp"], sig, "scalp"):
-                    changed = True
-                if _check_book_sl_tp(paper_bot_state["intraday"], sig, "intraday"):
-                    changed = True
-
-                if enabled and sig["candle_age_sec"] >= min_wait_sec:
-                    sb = paper_bot_state["scalp"]
-                    if not sb["active"] and sb["balance"] >= 1.0 and (now_s - sb.get("last_close", 0) > 90):
-                        # STRICT TREND + CANDLE COLOR + STRUCTURE CONFIRMATION
-                        macro_bull_ok = (sig["i_pts"] >= 15 and sig["s_poc_up"] >= sig["s_poc_dn"]) or sig["bull_sweep_reject"] or sig["bull_breakout_drive"]
-                        macro_bear_ok = (sig["i_pts"] <= -15 and sig["s_poc_dn"] >= sig["s_poc_up"]) or sig["bear_sweep_reject"] or sig["bear_breakdown_drive"]
-
-                        s_long = (
-                            sig["s_pts"] >= 50 and sig["s_bull"] >= 7 and (sig["s_bull"] - sig["s_bear"] >= 4)
-                            and macro_bull_ok and sig["structure_up"] and sig["prev_bull_confirmed"]
-                            and sig["live_px"] > sig["open"] and sig["live_px"] > sig["cur_poc"]
-                            and not sig["inst_bear_drive"] and not sig["retail_buys_trapped"]
-                            and (sig["range_location"] <= 0.76 or sig["bull_breakout_drive"])
-                            and (sig["inst_bull_drive"] or sig["bull_breakout_drive"] or sig["bull_sweep_reject"])
-                        )
-                        s_short = (
-                            sig["s_pts"] <= -50 and sig["s_bear"] >= 7 and (sig["s_bear"] - sig["s_bull"] >= 4)
-                            and macro_bear_ok and sig["structure_dn"] and sig["prev_bear_confirmed"]
-                            and sig["live_px"] < sig["open"] and sig["live_px"] < sig["cur_poc"]
-                            and not sig["inst_bull_drive"] and not sig["retail_sells_trapped"]
-                            and (sig["range_location"] >= 0.24 or sig["bear_breakdown_drive"])
-                            and (sig["inst_bear_drive"] or sig["bear_breakdown_drive"] or sig["bear_sweep_reject"])
-                        )
-
-                        if s_long or s_short:
-                            side = "LONG" if s_long else "SHORT"
-                            ep = sig["live_px"]
-                            if side == "LONG":
-                                struct_fl = sig["lowest_bid_abs_px"] if sig["lowest_bid_abs_px"] else min(sig["low"], sig["prev_lo"])
-                                raw_d = (ep - struct_fl) + sig["eff_step"] * 2.0
-                            else:
-                                struct_cl = sig["highest_ask_abs_px"] if sig["highest_ask_abs_px"] else max(sig["high"], sig["prev_hi"])
-                                raw_d = (struct_cl - ep) + sig["eff_step"] * 2.0
-
-                            # Realistic structure breathing SL (0.20% to 0.36%) & high-hit-rate TP (1.35R to 1.85R)
-                            sl_d = max(ep * 0.0020, min(raw_d, ep * 0.0036))
-                            sl = round(ep - sl_d if side == "LONG" else ep + sl_d, dec)
-                            tp_raw, tp_tag = _pick_server_magnet_tp(side, ep, sl_d, 1.35, 1.85, sig["magnets"])
-                            tp = round(tp_raw, dec)
-
-                            sl_pct = sl_d / ep
-                            max_loss_usd = sb["balance"] * 0.028
-                            safe_notional = min(sb["balance"] * lev, max_loss_usd / max(sl_pct, 0.0005))
-                            eff_margin = round(safe_notional / lev, 2)
-
-                            paper_post_entry_bounds["scalp"] = {"high": ep, "low": ep}
-                            sb["active"] = {
-                                "symbol": sym, "tf": tf_key, "side": side,
-                                "entry": round(ep, dec), "sl": sl, "tp": tp, "tp_tag": tp_tag,
-                                "init_risk": sl_d, "be_locked": False, "opened_ts": now_s,
-                                "margin": eff_margin, "leverage": lev,
-                                "reason": f"Score:{sig['s_pts']} | 🟢{sig['s_bull']}🔴{sig['s_bear']}⚪{sig['s_neu']} | TP:{tp_tag}"
-                            }
-                            changed = True
-
-                    ib = paper_bot_state["intraday"]
-                    if not ib["active"] and ib["balance"] >= 1.0 and (now_s - ib.get("last_close", 0) > 120):
-                        i_long = (
-                            sig["i_pts"] >= 50 and sig["i_bull"] >= 7 and (sig["i_bull"] - sig["i_bear"] >= 4)
-                            and sig["s_pts"] >= 36 and sig["structure_up"] and sig["prev_bull_confirmed"]
-                            and sig["live_px"] > sig["open"] and sig["live_px"] > sig["cur_poc"]
-                            and not sig["inst_bear_drive"] and not sig["retail_buys_trapped"]
-                            and (sig["range_location"] <= 0.76 or sig["bull_breakout_drive"])
-                        )
-                        i_short = (
-                            sig["i_pts"] <= -50 and sig["i_bear"] >= 7 and (sig["i_bear"] - sig["i_bull"] >= 4)
-                            and sig["s_pts"] <= -36 and sig["structure_dn"] and sig["prev_bear_confirmed"]
-                            and sig["live_px"] < sig["open"] and sig["live_px"] < sig["cur_poc"]
-                            and not sig["inst_bull_drive"] and not sig["retail_sells_trapped"]
-                            and (sig["range_location"] >= 0.24 or sig["bear_breakdown_drive"])
-                        )
-
-                        if i_long or i_short:
-                            side = "LONG" if i_long else "SHORT"
-                            ep = sig["live_px"]
-                            sw_ref = min(sig["low"], sig["prev5_lo"]) if side == "LONG" else max(sig["high"], sig["prev5_hi"])
-                            raw_d = abs(ep - sw_ref) + sig["eff_step"] * 2.5
-
-                            sl_d = max(ep * 0.0026, min(raw_d, ep * 0.0048))
-                            sl = round(ep - sl_d if side == "LONG" else ep + sl_d, dec)
-                            tp_raw, tp_tag = _pick_server_magnet_tp(side, ep, sl_d, 1.50, 2.20, sig["magnets"])
-                            tp = round(tp_raw, dec)
-
-                            sl_pct = sl_d / ep
-                            max_loss_usd = ib["balance"] * 0.038
-                            safe_notional = min(ib["balance"] * lev, max_loss_usd / max(sl_pct, 0.0005))
-                            eff_margin = round(safe_notional / lev, 2)
-
-                            paper_post_entry_bounds["intraday"] = {"high": ep, "low": ep}
-                            ib["active"] = {
-                                "symbol": sym, "tf": tf_key, "side": side,
-                                "entry": round(ep, dec), "sl": sl, "tp": tp, "tp_tag": tp_tag,
-                                "init_risk": sl_d, "be_locked": False, "opened_ts": now_s,
-                                "margin": eff_margin, "leverage": lev,
-                                "reason": f"Intra:{sig['i_pts']} (🟢{sig['i_bull']}🔴{sig['i_bear']}⚪{sig['i_neu']}) | TP:{tp_tag}"
-                            }
-                            changed = True
-
-            if changed:
-                _save_paper_state_to_turso()
-        except Exception:
-            pass
-
-@app.before_request
-def _start_paper_bot_once():
-    global paper_bot_thread
-    if paper_bot_thread is None or not paper_bot_thread.is_alive():
-        with paper_bot_lock:
-            if paper_bot_thread is None or not paper_bot_thread.is_alive():
-                paper_bot_thread = threading.Thread(target=_paper_bot_worker, name="server-paper-bot", daemon=True)
-                paper_bot_thread.start()
-
-@app.route("/api/paper-status")
-def api_paper_status():
-    with paper_bot_lock:
-        sym = paper_bot_state.get("symbol", "BTCUSDT")
-        px = last_trade.get(sym, {}).get("price")
-        out = dict(paper_bot_state)
-        out["live_price"] = px
-    return jsonify({"status": "ok", "data": out})
-
-@app.route("/api/paper-action", methods=["POST"])
-def api_paper_action():
-    data = request.get_json(silent=True) or {}
-    act = data.get("action")
-    with paper_bot_lock:
-        if act == "toggle":
-            paper_bot_state["enabled"] = not paper_bot_state.get("enabled", False)
-        elif act == "config":
-            if data.get("symbol") in SYMBOLS:
-                paper_bot_state["symbol"] = data["symbol"]
-            if data.get("tf") in TIMEFRAMES:
-                paper_bot_state["tf"] = data["tf"]
-            if data.get("leverage"):
-                paper_bot_state["leverage"] = int(data["leverage"])
-        elif act == "reset":
-            sym, tf_k, lev = paper_bot_state["symbol"], paper_bot_state["tf"], paper_bot_state["leverage"]
-            en_state = paper_bot_state.get("enabled", False)
-            paper_bot_state.clear()
-            paper_bot_state.update(_default_paper_state())
-            paper_bot_state["symbol"], paper_bot_state["tf"], paper_bot_state["leverage"] = sym, tf_k, lev
-            paper_bot_state["enabled"] = en_state
-            paper_post_entry_bounds["scalp"] = {"high": None, "low": None}
-            paper_post_entry_bounds["intraday"] = {"high": None, "low": None}
-        elif act == "close":
-            mode = data.get("mode", "scalp")
-            book = paper_bot_state.get(mode)
-            if book and book.get("active"):
-                p = book["active"]
-                px = float(last_trade.get(p["symbol"], {}).get("price") or p["entry"])
-                notional = float(p["margin"]) * float(p["leverage"])
-                move = ((px - p["entry"]) / p["entry"]) if p["side"] == "LONG" else ((p["entry"] - px) / p["entry"])
-                net_pnl = (notional * move) - (notional * 0.0012)
-                book["balance"] = round(max(0.0, float(book["balance"]) + net_pnl), 3)
-                if net_pnl > 0:
-                    book["wins"] += 1
-                else:
-                    book["losses"] += 1
-                book["history"].insert(0, {
-                    "time": time.strftime("%H:%M:%S", time.gmtime(time.time() + 19800)),
-                    "symbol": p["symbol"], "tf": p["tf"], "side": p["side"],
-                    "entry": p["entry"], "exit": px,
-                    "outcome": "MANUAL EXIT ✋", "pnl": round(net_pnl, 3), "reason": p["reason"]
-                })
-                book["active"] = None
-                book["last_close"] = time.time()
-                paper_post_entry_bounds[mode] = {"high": None, "low": None}
-    _save_paper_state_to_turso()
-    return jsonify({"status": "ok"})
-
-# ============================================================
-# END 24/7 SERVER-SIDE $10 DEMO PAPER BOT
-# ============================================================
 
 
 if __name__ == "__main__":
